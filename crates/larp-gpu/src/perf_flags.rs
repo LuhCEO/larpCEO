@@ -36,6 +36,12 @@ pub(crate) fn opt_copy_batch() -> bool {
 }
 
 #[inline]
+pub(crate) fn opt_pipeline_boost() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_PIPELINE_BOOST", "demand-based pipeline worker priority")
+}
+
+#[inline]
 pub(crate) fn opt_owned_slab() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_OPT_OWNED_SLAB", "shared GPU-owned buffer heaps")

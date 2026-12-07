@@ -31,18 +31,24 @@
 //! passes and frames read ([`Pending::lasting`]).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+mod priority;
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
+    // Worker index plus one, zero for queued/title-thread work.
+    maker: AtomicU32,
+    // Only set by an actual blocking wait.
+    priority_waiter: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
     key: String,
@@ -79,6 +85,8 @@ impl Pending {
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            maker: AtomicU32::new(0),
+            priority_waiter: AtomicBool::new(false),
             made: OnceLock::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
@@ -98,6 +106,8 @@ impl Pending {
             shaders: base.shaders.clone(),
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            maker: AtomicU32::new(0),
+            priority_waiter: AtomicBool::new(false),
             made: OnceLock::new(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
@@ -216,6 +226,7 @@ impl Pending {
             return false;
         }
         self.warmed.store(true, Ordering::Relaxed);
+        self.maker.store(0, Ordering::SeqCst);
         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
         true
     }
@@ -704,6 +715,25 @@ fn blocked_ms() -> f64 {
     BLOCKED_US.load(Ordering::Relaxed) as f64 / 1e3
 }
 
+/// Low-frequency cumulative snapshot for normal gameplay logs. Existing
+/// wait counters include warmup; priority counts measure jobs, not FPS.
+pub(super) fn wait_line() {
+    let (boosts, failures) = priority::counts();
+    let (blobs, compiled) = super::blobs::in_play_counts();
+    tracing::info!(
+        blocked_ms_total = format_args!("{:.3}", blocked_ms()),
+        worker_priority_boosts = boosts,
+        worker_priority_failures = failures,
+        created_in_play_from_blob = blobs.n,
+        from_blob_driver_ms = format_args!("{:.1}", blobs.total_ms),
+        from_blob_longest_ms = format_args!("{:.1}", blobs.longest_ms),
+        created_in_play_compiled = compiled.n,
+        compiled_driver_ms = format_args!("{:.1}", compiled.total_ms),
+        compiled_longest_ms = format_args!("{:.1}", compiled.longest_ms),
+        "pipelines: cumulative waits and worker priority"
+    );
+}
+
 /// Waits for `p` until it is made: on this thread if no worker has taken
 /// it, else until the worker is done. The watchdog is fed meanwhile
 /// ([`feeder`]).
@@ -745,6 +775,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         make_here(p);
     } else {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
+        priority::demand(p);
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
@@ -789,6 +820,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                 compiled_driver_ms = format_args!("{:.1}", compiled.total_ms),
                 compiled_longest_ms = format_args!("{:.1}", compiled.longest_ms),
                 blocked_ms_total = format_args!("{:.3}", blocked_ms()),
+                worker_priority_boosts = priority::counts().0,
+                worker_priority_failures = priority::counts().1,
                 "pipeline: a draw or dispatch waited for its pipeline in play"
             );
         }
@@ -991,6 +1024,7 @@ fn claim(p: &Pending) -> bool {
     if state != QUEUED && state != REQUESTED {
         return false;
     }
+    p.maker.store(0, Ordering::SeqCst);
     p.queue_state.store(MAKING, Ordering::Relaxed);
     true
 }
@@ -1107,6 +1141,9 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
     let started = Instant::now();
+    if !left.is_zero() {
+        priority::demand(p);
+    }
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
@@ -1501,7 +1538,7 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self) -> Option<Arc<Pending>> {
+    fn pop(&mut self, maker: u32) -> Option<Arc<Pending>> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
@@ -1516,6 +1553,7 @@ impl Queue {
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
+        p.maker.store(maker, Ordering::SeqCst);
         Some(p)
     }
 }
@@ -1545,10 +1583,10 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next() -> Arc<Pending> {
+fn next(maker: u32) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop() {
+        if let Some(p) = queue.pop(maker) {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -1680,6 +1718,7 @@ fn workers() -> bool {
                 builder = builder.stack_size(stack);
             }
             let spawned = builder.spawn(move || {
+                    let registration = crate::perf_flags::opt_pipeline_boost().then(|| priority::Registration::new(i));
                     let mut raised: Option<bool> = None;
                     loop {
                         if leaves(i, steady, holding_input()) {
@@ -1687,24 +1726,16 @@ fn workers() -> bool {
                             return;
                         }
                         let asked = Instant::now();
-                        let p = next();
-                        // Below the title's own threads (loading, recording),
-                        // but not while it is held at its menu, where it has
-                        // little to do ([`raise_in_hold`]).
-                        let raise = raised_now(holding_input(), raise_in_hold());
-                        if raised != Some(raise) {
-                            raised = Some(raise);
-                            // SAFETY: a plain call on our own thread.
-                            unsafe {
-                                use windows::Win32::System::Threading::*;
-                                let priority =
-                                    if raise { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
-                                let _ = SetThreadPriority(GetCurrentThread(), priority);
-                            }
+                        let p = next(registration.as_ref().map_or(0, |r| r.id()));
+                        let base = raised_now(holding_input(), raise_in_hold());
+                        let job = registration.as_ref().map(|r| r.begin(&p, base));
+                        if registration.is_none() && raised != Some(base) && priority::own_priority(base) {
+                            raised = Some(base);
                         }
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();
+                        drop(job);
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
@@ -1772,6 +1803,8 @@ fn say_drained() {
             compiled_driver_ms = format_args!("{:.1}", compiled.total_ms),
             compiled_longest_ms = format_args!("{:.1}", compiled.longest_ms),
             blocked_ms_total = format_args!("{:.3}", blocked_ms()),
+            worker_priority_boosts = priority::counts().0,
+            worker_priority_failures = priority::counts().1,
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
@@ -1999,7 +2032,7 @@ mod tests {
     }
 
     fn drained(queue: &mut Queue) -> Vec<String> {
-        std::iter::from_fn(|| queue.pop()).map(|p| p.shaders[0].hash.clone()).collect()
+        std::iter::from_fn(|| queue.pop(0)).map(|p| p.shaders[0].hash.clone()).collect()
     }
 
     #[test]

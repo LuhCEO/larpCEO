@@ -951,6 +951,11 @@ pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
 mod make;
+
+/// Snapshot of pipeline wait and priority counters for the memory line.
+pub(crate) fn wait_line() {
+    make::wait_line();
+}
 pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations

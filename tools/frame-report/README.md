@@ -78,3 +78,7 @@ For an isolated shared-buffer-heap A/B on a build that implements
 LARP_OPT_OWNED_SLAB, use `launch-benchmark.ps1 -Clean -OwnedSlabOff`
 for the control and `-Clean` for the candidate. The requested override
 is recorded in metadata; check the Larp log to confirm actual activation.
+
+For worker-priority A/B tests use `-PipelineBoostOff` for the control. Keep
+shared heaps at the same setting for both runs (e.g. `-OwnedSlabOff`).
+Check activation and cumulative wait/priority counters in Larp's log.

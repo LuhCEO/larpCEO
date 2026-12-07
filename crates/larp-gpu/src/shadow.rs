@@ -1705,6 +1705,7 @@ pub(crate) fn memory_line() {
         started.saturating_sub(finished),
         waiting,
     );
+    crate::pipeline::wait_line();
     let (slab_live, slab_kept, slab_placed) = crate::ownedslab::usage();
     if slab_placed != 0 {
         tracing::info!(slab_live_bytes=slab_live, slab_kept_bytes=slab_kept, slab_placed,

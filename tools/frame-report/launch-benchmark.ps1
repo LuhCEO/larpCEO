@@ -6,7 +6,7 @@
 # stream budget from options.ini, both in the package's folder, at each launch. The shader cache, the
 # game's saves and settings, and the log stay there too: cache\, data\, logs\play.log (written anew at
 # each launch).
-param([switch]$Intro, [switch]$SeriesS, [switch]$Clean, [string]$PresentMonPath, [switch]$OwnedSlabOff)
+param([switch]$Intro, [switch]$SeriesS, [switch]$Clean, [string]$PresentMonPath, [switch]$OwnedSlabOff, [switch]$PipelineBoostOff)
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
@@ -51,6 +51,7 @@ if (-not $Clean) {
     $env:LARP_PERF_OVERLAY = 'medium'
 }
 if ($OwnedSlabOff) { $env:LARP_OPT_OWNED_SLAB = '0' }
+if ($PipelineBoostOff) { $env:LARP_OPT_PIPELINE_BOOST = '0' }
 $env:LARP_LOG = 'info'
 # Optional: uncomment to enable MFGUnlocker (DLSS FG on RTX 30-series) or HDR10 output:
 # $env:LARP_MFG_UNLOCKER = '1'
@@ -76,6 +77,7 @@ $meta = [ordered]@{
     frame_rate = $opt['frame_rate']
     stream_budget = $opt['stream_budget']
     owned_slab_requested = $(if ($OwnedSlabOff) { 'off' } else { 'default' })
+    pipeline_boost_requested = $(if ($PipelineBoostOff) { 'off' } else { 'default' })
     executable_sha256 = (Get-FileHash -LiteralPath (Join-Path $bin 'larp.exe') -Algorithm SHA256).Hash
 }
 $meta | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $runDir 'metadata.json') -Encoding UTF8
