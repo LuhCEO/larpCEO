@@ -546,7 +546,7 @@ mod copy_runs_tests {
         }
     }
 
-    fn copy_runs_ref(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
+    pub(super) fn copy_runs_ref(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
         if copies.is_empty() {
             return Vec::new();
         }
