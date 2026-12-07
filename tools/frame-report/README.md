@@ -58,3 +58,18 @@ clock; its CPU-start timestamp is not the same event as this meter's
 timestamp. Do not equate present counts with genuine frame counts. Validate
 stream and event correspondence (especially with frame generation enabled)
 on actual gameplay before claiming agreement.
+
+## Fixed-route benchmark (Windows, Series X)
+
+Launch with `launch-benchmark.ps1 -Clean`. Once the driver reaches the
+same in-world starting point, run:
+
+    .\run-fixed-route.ps1 -RunDirectory 'C:\path\to\Larp\benchmarks\RUN-ID' -Seconds 120
+
+The script records a fixed QPC window, requests SC_CLOSE through the title's
+verified lifecycle hook (allowing suspend/save), and finalizes only the
+identified PresentMon session. It never force-kills the game. Analyze the
+`gameplay_start` and `gameplay_end` marks, not the later close/exit marks.
+If a window or recorder identity cannot be verified, or shutdown fails,
+check the logs and close the game normally. Use identical route, settings,
+cache state and duration across runs.
