@@ -13211,6 +13211,7 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    benchmark: Option<crate::frame_capture::Stream>,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -13227,6 +13228,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            benchmark: crate::frame_capture::Stream::new(),
             caption: None,
             plots: Plots::new(),
         }
@@ -13268,6 +13270,9 @@ impl Meter {
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
+        if let Some(benchmark) = &self.benchmark {
+            benchmark.frame();
+        }
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
         }
