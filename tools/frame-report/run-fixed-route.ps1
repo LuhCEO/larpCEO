@@ -64,7 +64,7 @@ function Get-TitleWindow {
         $pattern = 'benchmark: title lifecycle hook installed.*hwnd=' + $hwnd.ToInt64() + '(?:\D|$)'
         foreach ($log in @((Join-Path $r 'larp.log'),(Join-Path $r 'larp.log.err'))) {
             if (Test-Path -LiteralPath $log) {
-                if (Select-String -LiteralPath $log -Pattern $pattern -Quiet) { $hooked = $true; break }
+                if (Select-String -LiteralPath $log -SimpleMatch 'benchmark: title lifecycle hook installed' | Where-Object { ($_.Line -replace '\x1b\[[0-9;]*m','') -match $pattern } | Select-Object -First 1) { $hooked = $true; break }
             }
         }
     }
