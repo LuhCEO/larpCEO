@@ -73,3 +73,8 @@ identified PresentMon session. It never force-kills the game. Analyze the
 If a window or recorder identity cannot be verified, or shutdown fails,
 check the logs and close the game normally. Use identical route, settings,
 cache state and duration across runs.
+
+For an isolated shared-buffer-heap A/B on a build that implements
+LARP_OPT_OWNED_SLAB, use `launch-benchmark.ps1 -Clean -OwnedSlabOff`
+for the control and `-Clean` for the candidate. The requested override
+is recorded in metadata; check the Larp log to confirm actual activation.
