@@ -19,15 +19,18 @@ lighting read needs (byte & 63)^2 / 3969 rather than byte/255.
 The patch leaves classification, producer, history, denoising, light
 strength and constant entries intact, and retains packed-nibble decoding
 for the actual byte format. It changes the existing native-code rules for
-231 precisely inspected material-program lengths/FNVs. No broader
+240 precisely inspected material-program lengths/FNVs. No broader
 shader translation code changes, so the per-program rule digest separates
 affected shader cache entries only. No global cache purge.
 
 The experiment does not yet establish a general per-resource runtime format
 discriminator. It must not be enabled for default/Low, Medium, Ultra, or
-arbitrary titles. The nine descriptor-offset candidates that did not match
-the exact native instruction sequence are not changed. Other writers
-and other consumer layouts remain to be checked. Validate actual scenes
+arbitrary titles. Nine originally excluded consumers were found to have the same atlas load
+and two visibility branches with a single extra no-op instruction. A later
+character-shadow capture bound the filtered R8_UINT atlas to one of these
+programs (8e7bd6d0b2ecdc6f). All nine now use the same decoder with a
+72-byte replacement interval; the previous 231 rules are unchanged.
+Other writers and other consumer layouts remain to be checked. Validate actual scenes
 with moving lights, hair, transparency and cutscenes, then benchmark
 genuine rendered frames at equivalent quality. Do not claim smoothness or
 fidelity improvements until the visual and timing tests pass.

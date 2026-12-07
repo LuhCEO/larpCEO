@@ -89,6 +89,22 @@ const fn local_mask_words(b: u32, lo: u32, hi_out: u32, lo_out: u32) -> [u32; 17
     ]
 }
 
+
+// Nine additional consumers have an s_nop after the original scalar branch.
+// Keep their 72-byte interval and the same decode/branch sequence. The two
+// paths meet at the trailing nop, then the original common successor.
+#[cfg(feature = "experimental-local-shadow-mask")]
+const fn local_mask_words_padded(b: u32, lo: u32, hi_out: u32, lo_out: u32) -> [u32; 18] {
+    let core = local_mask_words(b, lo, hi_out, lo_out);
+    let mut words = [0xBF80_0000; 18];
+    let mut i = 0;
+    while i < core.len() {
+        words[i] = core[i];
+        i += 1;
+    }
+    words
+}
+
 &[
     // CS_DefragHeap_ComputeRelocations: thread groups of 128, two console waves, LDS.
     //
@@ -1260,5 +1276,26 @@ const fn local_mask_words(b: u32, lo: u32, hi_out: u32, lo_out: u32) -> [u32; 17
     Code { len: 51328, fnv: 0x29736addc848dc1e, from: 0x718c, to: 0x71d0, every_host: true, words: &local_mask_words(157, 158, 158, 159) },
     #[cfg(feature = "experimental-local-shadow-mask")]
     Code { len: 58112, fnv: 0xa2ff11720ee549cd, from: 0x78e4, to: 0x7928, every_host: true, words: &local_mask_words(172, 173, 173, 174) },
+    // Padded atlas consumers verified by native disassembly and captured
+    // lighting bindings (8e7bd6d0b2ecdc6f). Each has one internal branch
+    // into the interval and the original join at from + 72.
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 37184, fnv: 0x760f35d42299455c, from: 0x50f0, to: 0x5138, every_host: true, words: &local_mask_words_padded(92, 95, 99, 100) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 29440, fnv: 0x3d5423be2b0d6345, from: 0x32a8, to: 0x32f0, every_host: true, words: &local_mask_words_padded(92, 95, 99, 100) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 25728, fnv: 0x9d5988fdc59f4ada, from: 0x3188, to: 0x31d0, every_host: true, words: &local_mask_words_padded(79, 80, 81, 82) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 21568, fnv: 0xbc50579a7371ffb0, from: 0x2168, to: 0x21b0, every_host: true, words: &local_mask_words_padded(79, 80, 81, 82) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 37696, fnv: 0x358a140cbd743e81, from: 0x5220, to: 0x5268, every_host: true, words: &local_mask_words_padded(95, 98, 102, 103) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 29888, fnv: 0xb34bc11476f3ac2c, from: 0x3398, to: 0x33e0, every_host: true, words: &local_mask_words_padded(95, 98, 102, 103) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 32000, fnv: 0x0df0ce1e646048ec, from: 0x32b8, to: 0x3300, every_host: true, words: &local_mask_words_padded(84, 90, 91, 92) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 28864, fnv: 0xd9aa69a4c8ab8898, from: 0x3af0, to: 0x3b38, every_host: true, words: &local_mask_words_padded(104, 106, 107, 108) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 24256, fnv: 0x487b9ef6405fd61d, from: 0x28e8, to: 0x2930, every_host: true, words: &local_mask_words_padded(104, 106, 107, 108) },
 ]
 }

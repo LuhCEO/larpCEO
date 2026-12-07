@@ -15,29 +15,40 @@ const DEFRAG_SCAN: &[u32] = include!("../src/emit/by_hash/defrag_scan.rs");
 const CODE: &[Code] = include!("../src/emit/by_hash/code.rs");
 
 fn is_local_mask(c: &Code) -> bool {
-    c.words.len() == 17 && c.words[0] == 0xBF8C_3F70
+    matches!(c.words.len(), 17 | 18) && c.words[0] == 0xBF8C_3F70
         && c.words[1] == 0xBF84_0007 && c.words[6] == 0x3984_1883
 }
 
 #[test]
 fn local_shadow_mask_rules_are_opt_in_and_non_overlapping() {
     let rules: Vec<_> = CODE.iter().filter(|c| is_local_mask(c)).collect();
-    assert_eq!(rules.len(), if cfg!(feature = "experimental-local-shadow-mask") { 231 } else { 0 });
+    assert_eq!(rules.len(), if cfg!(feature = "experimental-local-shadow-mask") { 240 } else { 0 });
+    assert_eq!(rules.iter().filter(|c| c.words.len() == 18).count(), if cfg!(feature = "experimental-local-shadow-mask") { 9 } else { 0 });
     let mut keys = HashSet::new();
     for c in rules {
-        assert!(c.every_host && c.from % 4 == 0 && c.to - c.from == 68 && c.to <= c.len);
+        assert!(c.every_host && c.from % 4 == 0 && c.to - c.from == 4 * c.words.len() && c.to <= c.len);
         assert!(keys.insert((c.len, c.fnv)));
         assert_eq!(CODE.iter().filter(|d| d.len == c.len && d.fnv == c.fnv).count(), 1);
         let bytes: Vec<u8> = c.words.iter().copied().chain([0xBF81_0000]).flat_map(u32::to_le_bytes).collect();
         let ops = larp_shader::gfx10::decode(&bytes).expect("valid patch control flow");
         let names: Vec<_> = ops.iter().map(|i| i.name().unwrap_or("unknown")).collect();
-        assert_eq!(names, [
+        let mut expected = vec![
             "s_waitcnt", "s_cbranch_scc0", "v_and_b32", "v_mul_u32_u24",
             "v_cvt_f32_u32", "v_mul_legacy_f32", "v_mov_b32", "s_branch",
             "v_and_b32", "v_lshrrev_b32", "v_cvt_f32_ubyte0",
-            "v_cvt_f32_ubyte0", "v_mul_legacy_f32", "v_mul_legacy_f32", "s_endpgm",
-        ]);
-        assert_eq!(ops.last().unwrap().offset, 68);
+            "v_cvt_f32_ubyte0", "v_mul_legacy_f32", "v_mul_legacy_f32",
+        ];
+        if c.words.len() == 18 {
+            assert_eq!(c.words[17], 0xBF80_0000);
+            expected.push("s_nop");
+        }
+        expected.push("s_endpgm");
+        assert_eq!(names, expected);
+        // The conditional skips to word 9, the nibble arm. The unconditional
+        // branch joins at word 17 (the padded version has a harmless nop).
+        assert_eq!(2 + (c.words[1] & 0xffff), 9);
+        assert_eq!(9 + (c.words[8] & 0xffff), 17);
+        assert_eq!(ops.last().unwrap().offset as usize, c.words.len() * 4);
     }
 }
 
