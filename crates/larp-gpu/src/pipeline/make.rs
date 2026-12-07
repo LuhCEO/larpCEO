@@ -43,7 +43,7 @@ mod priority;
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
-    pub(crate) graphics: Option<Box<GraphicsState>>,
+    pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
     // Worker index plus one, zero for queued/title-thread work.
     maker: AtomicU32,
@@ -58,6 +58,10 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    /// Created by the title during its world's load (after the menu's hold,
+    /// before the render phases): made and kept, since the world draws it
+    /// within seconds ([`created`]).
+    world: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -79,8 +83,17 @@ unsafe impl Send for Pending {}
 unsafe impl Sync for Pending {}
 
 impl Pending {
-    pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
-        let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
+    pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
+        let described = graphics.as_deref().map(GraphicsState::describe);
+        Self::new_described(shaders, graphics, described.as_deref().unwrap_or(""))
+    }
+
+    pub(crate) fn new_described(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Arc<GraphicsState>>,
+        described: &str,
+    ) -> Pending {
+        let key = key_of_described(shaders.iter().map(|s| (s.stage, s.hash.as_str())), described);
         Pending {
             shaders,
             graphics,
@@ -91,6 +104,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
@@ -112,6 +126,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
@@ -175,22 +190,75 @@ impl Pending {
         // drawn whole with its base pipeline until then ([`ready`]), which
         // shows (dithered clouds flickering).
         let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
-        let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn;
+        // One the title created during its world's load (`LARP_KEEP_WORLD_LOAD`)
+        // is made and kept too, as if a draw had asked for it, under the same
+        // commit guard as the drawn ones and the quad mask variants.
+        let world = !compute
+            && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
         let warming = self.needs_blob_only(keep_resident);
-        let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
-        if passed {
-            if self.release_if_unasked(keep_resident) {
-                let (lock, done) = &DONE;
-                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-                done.notify_all();
-                return;
-            }
-            made = host();
+        // A pipeline made only for its blob, whose blob the warm manifest
+        // names and is on disk, is passed over without being described
+        // (`super::manifest`): no translation, no root signature.
+        let expected = if warming { super::manifest::expected(&self.key) } else { None };
+        let decision = super::manifest::warm_decision(
+            super::manifest::mode(),
+            warming,
+            expected.is_some(),
+            expected.as_deref().is_some_and(super::blobs::on_disk),
+        );
+        let skip = decision == super::manifest::Warm::Skip;
+        let warmed = warm_or_make(
+            skip,
+            || {
+                forget_described();
+                let (made, passed) = super::blobs::unless_on_disk(warming, host);
+                let name = super::blobs::take_last_name();
+                let checked = match (decision, expected.as_deref()) {
+                    (super::manifest::Warm::Verify, Some(expected)) => {
+                        super::manifest::verified(&self.key, expected, name.as_deref())
+                    }
+                    _ => true,
+                };
+                if made.is_some() || passed {
+                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                } else if !checked {
+                    super::manifest::forget(&self.key);
+                }
+                (made, passed)
+            },
+            || self.release_if_unasked(keep_resident),
+            || {
+                forget_described();
+                let made = host();
+                if made.is_some() {
+                    let name = super::blobs::take_last_name();
+                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                }
+                made
+            },
+        );
+        // Passed over and released: only now is it not made.
+        let (passed_over, skipped) = passed_over_counted(skip, warmed.is_none());
+        if passed_over {
+            super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
         }
+        if skipped {
+            super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
+        }
+        let Some(made) = warmed else {
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+            return;
+        };
         if made.is_none() || !self.release_if_unasked(keep_resident) {
+            if world && made.is_some() {
+                WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
+            }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            if (keep_drawn || keep_quad) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+            if (keep_drawn || keep_quad || world) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
                 refresh_drawn_commit_guard();
             }
             let _ = self.made.set(made);
@@ -264,15 +332,26 @@ impl Pending {
 }
 
 /// What identifies a title pipeline across runs: its shaders, by stage and
-/// container hash, and all its graphics state holds.
-pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, graphics: Option<&GraphicsState>) -> String {
+/// container hash, and a preformatted `GraphicsState::describe()` string.
+pub(crate) fn key_of_described<'a>(
+    shaders: impl Iterator<Item = (&'a str, &'a str)>,
+    described: &str,
+) -> String {
     let mut key = blake3::Hasher::new();
     for (stage, hash) in shaders {
         key.update(stage.as_bytes());
         key.update(hash.as_bytes());
     }
-    key.update(graphics.map(|g| g.describe()).unwrap_or_default().as_bytes());
+    key.update(described.as_bytes());
     key.finalize().to_hex()[..32].to_owned()
+}
+
+/// What identifies a title pipeline across runs: its shaders, by stage and
+/// container hash, and all its graphics state holds.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, graphics: Option<&GraphicsState>) -> String {
+    let described = graphics.map(GraphicsState::describe);
+    key_of_described(shaders, described.as_deref().unwrap_or(""))
 }
 
 /// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
@@ -404,12 +483,64 @@ fn drawn_before(key: &str) -> bool {
         .contains(key)
 }
 
+/// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`
+/// if it was passed over for its blob and released ([`Pending::release_if_unasked`]).
+///
+/// `skip`: the warm manifest passes it over (`super::manifest::Warm::Skip`)
+/// without describing it; otherwise `describe` makes it, loads it or passes
+/// it over for its blob on disk (`super::blobs::unless_on_disk`), returning
+/// what it made and whether it passed it over. Passed over either way, it is
+/// released only if nothing asked for it meanwhile: the warming decision was
+/// taken before (`Pending::needs_blob_only`), and a draw that asked since
+/// then, under the queue's lock, makes `release` refuse, so the pipeline is
+/// made here (`host`) rather than left unmade for a draw waiting for it.
+fn warm_or_make<T>(
+    skip: bool,
+    describe: impl FnOnce() -> (Option<T>, bool),
+    release: impl FnOnce() -> bool,
+    host: impl FnOnce() -> Option<T>,
+) -> Option<Option<T>> {
+    let (made, passed) = if skip { (None, true) } else { describe() };
+    if !passed {
+        return Some(made);
+    }
+    if release() {
+        return None;
+    }
+    Some(host())
+}
+
+/// Which counters a pipeline [`warm_or_make`] passed over adds to:
+/// `super::blobs::PASSED_OVER`, and `super::manifest::SKIPPED` when the warm
+/// manifest passed it over (`skip`). Neither unless it was `released`: one a
+/// draw asked for meanwhile is made after all, and is counted as made.
+fn passed_over_counted(skip: bool, released: bool) -> (bool, bool) {
+    (released, released && skip)
+}
+
+/// Forgets what this thread's last description left for the warm manifest
+/// (`super::blobs::take_last_name`, `super::samplers::take_run_own`), before
+/// [`Pending::make`] describes a pipeline: what it notes is that pipeline's.
+fn forget_described() {
+    let _ = super::blobs::take_last_name();
+    let _ = super::samplers::take_run_own();
+}
+
 /// Whether a quad mask variant is kept resident once made: yes, unless the
 /// Windows commit headroom fell below the drawn-pipeline floor
 /// ([`refresh_drawn_commit_guard`]), which pauses this retention as it does
 /// the drawn pipelines'.
 fn keeps_quad_variant(is_quad_variant: bool, commit_low: bool) -> bool {
-    is_quad_variant && !commit_low
+    kept_under_commit_guard(is_quad_variant, commit_low)
+}
+
+/// Whether a pipeline `wanted` resident is kept: not while the Windows
+/// commit headroom is below the drawn-pipeline floor
+/// ([`refresh_drawn_commit_guard`]). The one guard of the quad mask variants
+/// ([`keeps_quad_variant`]) and of the world's load (`LARP_KEEP_WORLD_LOAD`,
+/// [`world_load_may_mark`]).
+fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
+    wanted && !commit_low
 }
 
 fn keep_drawn_pipeline(key: &str) -> bool {
@@ -1138,20 +1269,25 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
 static KEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 
-/// Waits until `p` is made or `left` has passed.
+/// Waits until p is made or left has passed. The actual demand is
+/// published before sleeping; the maker either receives the external raise
+/// or observes demand at job entry. Recheck under DONE before each wait.
 fn until_made(p: &Pending, left: Duration) {
     let started = Instant::now();
     if !left.is_zero() {
         priority::demand(p);
     }
     let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    loop {
+        let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if p.made.get().is_some() {
+            break;
+        }
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
         }
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+        let _ = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -1174,13 +1310,21 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 /// Hands `p` to the workers unless it is queued or made, or one of its
 /// shaders is skipped (`LARP_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>) {
-    // One made and released already has its blob: its first draw makes it.
-    if p.warmed.load(Ordering::Relaxed) {
+    // One made and released already has its blob: its first draw makes it,
+    // unless the title created it during its world's load: a blob on disk
+    // is not a live pipeline, so that one is made and kept now.
+    if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
         start(p, QUEUED);
     }
+}
+
+/// Whether [`queue`] leaves a pipeline to its first draw: one warmed from
+/// its blob and released, unless it is kept for the world's load.
+fn queue_skips_warmed(warmed: bool, world: bool) -> bool {
+    warmed && !world
 }
 
 /// At the title's creation of a pipeline: the one with its key, queued for
@@ -1190,8 +1334,125 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
+    // The world's load (after the menu's hold, before the render phases):
+    // kept once made (`LARP_KEEP_WORLD_LOAD=1`, opt-in). Otherwise these
+    // are made and let go with nothing asking, and the world's first frames
+    // make them again at their draws (139 in the first second of one run, a
+    // 1.6 s frame).
+    if keep_world_load()
+        && !p.computes()
+        && in_world_load(
+            PHASES_HOOKED.load(Ordering::Relaxed),
+            HOLD.load(Ordering::Relaxed),
+            PHASES_DONE.load(Ordering::Relaxed),
+            HOLD_ENDED_MS.load(Ordering::Relaxed),
+            crate::host::now_ms(),
+        )
+        && world_load_admits(&p)
+    {
+        p.world.store(true, Ordering::Relaxed);
+    }
     queue(&p);
+    // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
+    // set, the world's load) has its quad mask variant queued with it, so
+    // that the hold and the load make both, and keep it (`keeps_quad_variant`,
+    // under the commit guard). Without it, on a start with no list of
+    // variants (a new install) each variant's first draw finds none: drawn
+    // whole with its base pipeline until the workers have made it
+    // (`BudgetedWait::SkipQuadVariant`, the dithered fade-in flickering), or
+    // made on the draw thread with `LARP_QUAD_VARIANT_WAIT=1`. `shared` and
+    // the queue hand back the one already queued or made, so a variant is
+    // never queued twice.
+    if quad_prewarm()
+        && !PHASES_DONE.load(Ordering::Relaxed)
+        && let Some(g) = p.graphics.as_deref()
+        && g.takes_quad_mask()
+    {
+        let q = shared(Pending::quad_of(&p));
+        if q.made.get().is_none() {
+            queue(&q);
+            QUAD_AT_CREATION.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     p
+}
+
+/// Pipelines made and kept because the title created them during its
+/// world's load ([`Pending::world`]).
+static WORLD_LOAD_KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// The most creations the world's load marks to keep: the world's first
+/// second made 139 at their draws in one run, so this covers the entry burst
+/// while bounding what an 8-12 GB card or a 16-32 GB PC holds extra.
+const WORLD_LOAD_MAX: u64 = 256;
+
+/// Creations the world's load has marked ([`world_load_admits`]).
+static WORLD_LOAD_MARKED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether one more creation in the world's load may be marked to keep: not
+/// past [`WORLD_LOAD_MAX`], and not once Windows commit headroom is low (the
+/// same 4 GiB floor that pauses drawn-pipeline retention).
+fn world_load_admits(p: &Pending) -> bool {
+    if p.world.load(Ordering::Relaxed) {
+        return true;
+    }
+    let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
+    if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+        refresh_drawn_commit_guard();
+    }
+    if !world_load_may_mark(marked, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
+        return false;
+    }
+    WORLD_LOAD_MARKED.fetch_add(1, Ordering::Relaxed) < WORLD_LOAD_MAX
+}
+
+/// [`world_load_admits`] for `marked` creations so far and the commit guard.
+fn world_load_may_mark(marked: u64, commit_low: bool) -> bool {
+    kept_under_commit_guard(marked < WORLD_LOAD_MAX, commit_low)
+}
+
+/// Whether `LARP_KEEP_WORLD_LOAD` keeps the pipelines made for the world's
+/// load: opt-in, only when it is `1`.
+fn parse_keep_world_load(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+fn keep_world_load() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_keep_world_load(std::env::var("LARP_KEEP_WORLD_LOAD").ok().as_deref()))
+}
+
+/// The detour of the title's render-phase build is placed
+/// ([`render_phases_hooked`]): only then does [`wait_until_all_made`] run,
+/// so only then can [`PHASES_DONE`] close the world-load window.
+static PHASES_HOOKED: AtomicBool = AtomicBool::new(false);
+
+/// When (host ms) the menu's hold ended; 0 while it has not.
+static HOLD_ENDED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The longest the world-load window stays open after the hold, in case the
+/// render phases are never built (a title left at its menu).
+const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
+
+/// The menu's hold ended: opens the world-load window ([`in_world_load`]).
+/// The clock is read only with `LARP_KEEP_WORLD_LOAD=1`.
+fn note_hold_ended() {
+    if keep_world_load() {
+        HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
+    }
+}
+
+/// Called when the detour of the title's render-phase build is placed.
+pub(crate) fn render_phases_hooked() {
+    PHASES_HOOKED.store(true, Ordering::Relaxed);
+}
+
+/// Whether a creation now falls in the world's load: the render-phase
+/// detour is placed, the hold is over, the phases are not built yet, and
+/// the hold ended less than [`WORLD_LOAD_WINDOW_MS`] ago. Without the
+/// detour nothing would close the window, so it never opens.
+fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64, now_ms: u64) -> bool {
+    hooked && !hold && !phases_done && hold_ended_ms != 0 && now_ms.saturating_sub(hold_ended_ms) < WORLD_LOAD_WINDOW_MS
 }
 
 /// Queues every pipeline the list of earlier runs names
@@ -1205,32 +1466,57 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// keys a previous draw requested. Many pipelines share render targets
 /// with fading draws but never use the mask. A first request for a new
 /// variant is handled by [`ready`], including its usual cache lookup.
+/// `LARP_QUAD_PREWARM=1` ([`quad_prewarm`]) adds the variant of every
+/// pipeline that can take the mask.
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
-        let bytes = super::created::container_bytes();
-        let mut stored = super::created::ListedShaders::new(&bytes);
+        // Before any listed pipeline is queued: those it names are then
+        // passed over undescribed (`Pending::make`).
+        super::manifest::load();
         let with_variant = super::created::quads();
-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
-        super::created::visit_list(|listed| {
-            let shaders: Option<Vec<Arc<Shader>>> = listed
-                .shaders
-                .iter()
-                .map(|(stage, hash)| stored.resolve(stage, hash))
-                .collect();
-            let Some(shaders) = shaders else {
-                without_shader += 1;
-                return;
-            };
-            let p = shared(Pending::new(shaders, listed.graphics()));
+        let [mut queued, mut variants] = [0u64; 2];
+        // What is read here is also what the first save of the list needs
+        // of the files (`super::created::seed`), so that the blobs' writer
+        // does not read and key them again; only when both read whole.
+        let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
+            let p = shared(pending);
             queue(&p);
             queued += 1;
-            if p.graphics.is_some() && with_variant.contains(p.key()) {
+            // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
+            // quad sample mask (the title's dithered fade-in), not only those
+            // an earlier run's draw asked a variant of. An unseen variant is
+            // not ready at its first fade-in draw: since v1.2.1 that draw is
+            // drawn whole with the base pipeline until the workers have made
+            // it (by default), or waits for it to be compiled on the draw
+            // thread, 0.3-1.8 s each (83 of one run's 93 in-play compiles),
+            // with `LARP_QUAD_VARIANT_WAIT=1`. Prewarmed, it is made here and
+            // kept (`keeps_quad_variant`), so it is ready. Guessing is why it
+            // is opt-in: #109 narrowed the startup prewarm to the variants
+            // used before, as guessed ones caused real creations on warm
+            // starts. `takes_quad_mask` keeps the guess to pipelines that can
+            // take the mask at all.
+            if let Some(g) = p.graphics.as_deref()
+                && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
+            {
                 queue(&shared(Pending::quad_of(&p)));
                 variants += 1;
             }
-        });
+            p
+        }));
+        let without_shader = match read {
+            Some(Ok(read)) => {
+                let n = read.without_shader;
+                super::created::seed(read);
+                n
+            }
+            Some(Err(e)) => {
+                tracing::warn!(error = %e, "pipelines: the listed creations could not be read");
+                0
+            }
+            None => 0,
+        };
         tracing::info!(
             listed = queued + without_shader,
             queued,
@@ -1247,6 +1533,34 @@ fn listed() {
     }
     progress();
 }
+
+/// `LARP_QUAD_PREWARM=1`: [`listed`] and [`created`] also prewarm the quad
+/// mask variant of every pipeline that can take the mask
+/// (`GraphicsState::takes_quad_mask`), not only those a draw asked for in an
+/// earlier run. Opt-in: upstream's #109 narrowed the startup prewarm to
+/// previously used variants because guessing caused real creations on warm
+/// starts. Since v1.2.1 every quad mask variant made is kept resident while
+/// the commit headroom holds (`keeps_quad_variant`), so the guessed ones cost
+/// memory too; the drawn-pipeline commit guard pauses that.
+fn quad_prewarm() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_quad_prewarm(std::env::var("LARP_QUAD_PREWARM").ok().as_deref());
+        if on {
+            tracing::info!("pipelines (LARP_QUAD_PREWARM): quad mask variants of every depth-tested triangle pipeline are prewarmed");
+        }
+        on
+    })
+}
+
+/// The value of `LARP_QUAD_PREWARM`: on only for `1`.
+fn parse_quad_prewarm(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// Quad mask variants queued with their pipeline's creation before the
+/// render phases (`LARP_QUAD_PREWARM`).
+static QUAD_AT_CREATION: AtomicU64 = AtomicU64::new(0);
 
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
@@ -1268,6 +1582,10 @@ pub fn holding_input() -> bool {
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
+
+/// The title's render phases are built ([`wait_until_all_made`] returned):
+/// its creations from then are in play.
+static PHASES_DONE: AtomicBool = AtomicBool::new(false);
 
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
@@ -1294,11 +1612,19 @@ pub fn wait_until_all_made() {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
+    PHASES_DONE.store(true, Ordering::Relaxed);
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
+    if keep_world_load() {
+        tracing::info!(
+            world_load_kept = WORLD_LOAD_KEPT.load(Ordering::Relaxed),
+            world_load_marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed),
+            "pipelines (LARP_KEEP_WORLD_LOAD): the world's load is over"
+        );
+    }
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).
@@ -1358,15 +1684,38 @@ fn progress() {
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                    note_hold_ended();
                     HOLD.store(false, Ordering::Relaxed);
+                    let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
+                    // The `_s` times are thread-seconds summed over every
+                    // thread since the start, as in the "host pipelines: all
+                    // made" line: they run past the wall time with workers
+                    // side by side.
+                    let secs = |ns: &AtomicU64| ns.load(Ordering::Relaxed) as f64 / 1e9;
                     tracing::info!(
                         made,
                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+                        manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
+                        translating_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[0])),
+                        waiting_for_translations_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[1])),
+                        workers_making_s = format_args!("{:.1}", secs(&WORKER_NS[1])),
+                        pipeline_queue_peak = HOLD_PEAK.load(Ordering::Relaxed),
+                        blob_writer_queue_peak = super::blobs::queue_peak(),
+                        shader_cache_hits,
+                        shader_cache_misses,
+                        worker_priority_boosts = priority::counts().0,
+                        worker_priority_failures = priority::counts().1,
                         "pipelines: every queued one is made, the title gets its input"
                     );
+                    if quad_prewarm() {
+                        tracing::info!(
+                            quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),
+                            "pipelines (LARP_QUAD_PREWARM): quad mask variants queued with their pipeline's creation"
+                        );
+                    }
                     if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
                         preload_done(made);
                     }
@@ -1391,6 +1740,7 @@ fn progress() {
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
+        note_hold_ended();
         HOLD.store(false, Ordering::Relaxed);
     }
 }
@@ -1577,7 +1927,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
         if new {
-            PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+            let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
+            PEAK.fetch_max(waiting, Ordering::Relaxed);
+            HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
         }
         AVAILABLE.notify_one();
     }
@@ -1785,6 +2137,10 @@ static WORKER_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The most pipelines waiting at once since the workers last ran out.
 static PEAK: AtomicU64 = AtomicU64::new(0);
 
+/// The most pipelines waiting at once since the start: never reset, unlike
+/// [`PEAK`] ([`say_drained`]); said when the hold ends ([`progress`]).
+static HOLD_PEAK: AtomicU64 = AtomicU64::new(0);
+
 /// The workers ran out of work: the "host pipelines: all made" line, after
 /// a batch of 10 or more.
 fn say_drained() {
@@ -1941,6 +2297,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {
+        assert!(world_load_may_mark(0, false));
+        assert!(world_load_may_mark(WORLD_LOAD_MAX - 1, false));
+        assert!(!world_load_may_mark(WORLD_LOAD_MAX, false));
+        assert!(!world_load_may_mark(0, true));
+    }
+
+    #[test]
+    fn a_warmed_pipeline_is_queued_again_only_for_the_world_load() {
+        assert!(!queue_skips_warmed(false, false));
+        assert!(!queue_skips_warmed(false, true));
+        assert!(queue_skips_warmed(true, false));
+        assert!(!queue_skips_warmed(true, true));
+    }
+
+    #[test]
+    fn world_load_window_needs_the_detour_and_closes() {
+        let ended = 10_000;
+        // Open: detour placed, hold over, phases not built, within the window.
+        assert!(in_world_load(true, false, false, ended, ended + 5_000));
+        // No detour (no hook for this build, or not placed): never opens.
+        assert!(!in_world_load(false, false, false, ended, ended + 5_000));
+        // Still at the menu's hold, or the hold never ended.
+        assert!(!in_world_load(true, true, false, ended, ended + 5_000));
+        assert!(!in_world_load(true, false, false, 0, 5_000));
+        // The render phases are built: closed.
+        assert!(!in_world_load(true, false, true, ended, ended + 5_000));
+        // Past the time limit: closed.
+        assert!(in_world_load(true, false, false, ended, ended + WORLD_LOAD_WINDOW_MS - 1));
+        assert!(!in_world_load(true, false, false, ended, ended + WORLD_LOAD_WINDOW_MS));
+    }
+
+    #[test]
+    fn keep_world_load_is_off_unless_one() {
+        assert!(!parse_keep_world_load(None));
+        assert!(parse_keep_world_load(Some("1")));
+        assert!(parse_keep_world_load(Some(" 1 ")));
+        assert!(!parse_keep_world_load(Some("")));
+        assert!(!parse_keep_world_load(Some("junk")));
+        assert!(!parse_keep_world_load(Some("0")));
+        assert!(!parse_keep_world_load(Some(" 0 ")));
+    }
+
+    #[test]
     fn commit_headroom_saturates_at_zero() {
         let commit = SystemCommit { used: 60 << 30, limit: 64 << 30 };
         assert_eq!(commit.headroom(), 4 << 30);
@@ -1999,6 +2399,17 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn parse_quad_prewarm_is_on_only_for_one() {
+        assert!(!parse_quad_prewarm(None));
+        assert!(!parse_quad_prewarm(Some("")));
+        assert!(!parse_quad_prewarm(Some("0")));
+        assert!(!parse_quad_prewarm(Some("true")));
+        assert!(!parse_quad_prewarm(Some("11")));
+        assert!(parse_quad_prewarm(Some("1")));
+        assert!(parse_quad_prewarm(Some(" 1 ")));
     }
 
     #[test]
@@ -2199,6 +2610,114 @@ mod tests {
         let added = BLOCKED_US.load(Ordering::Relaxed).saturating_sub(before);
         assert!(added >= 10_000, "only {added} us of a >=20 ms wait counted");
     }
+
+    /// The warm manifest passes a pipeline over for its blob (`warming`
+    /// decided while nothing had asked for it); a draw that asks before it is
+    /// released makes the release refuse, and the pipeline is made, not left
+    /// unmade for the draw waiting for it.
+    #[test]
+    fn a_pipeline_the_manifest_passes_over_is_made_if_a_draw_asks_meanwhile() {
+        let p = pending("pixel", "warm");
+        let warming = p.needs_blob_only(false);
+        assert!(warming);
+        let skip = super::super::manifest::warm_decision(super::super::manifest::Mode::On, warming, true, true)
+            == super::super::manifest::Warm::Skip;
+        assert!(skip);
+        // A draw asks after the decision ([`ready`]).
+        p.asked.store(3, Ordering::Relaxed);
+        let made = warm_or_make(
+            skip,
+            || panic!("passed over undescribed"),
+            || p.release_if_unasked(false),
+            || Some("host pipeline"),
+        );
+        assert_eq!(made, Some(Some("host pipeline")));
+        assert!(!p.warmed.load(Ordering::Relaxed), "not released");
+
+        // Nothing asked: released, nothing made.
+        let q = pending("pixel", "warm unasked");
+        let made = warm_or_make(true, || panic!("undescribed"), || q.release_if_unasked(false), || -> Option<&str> {
+            panic!("not made")
+        });
+        assert_eq!(made, None);
+        assert!(q.warmed.load(Ordering::Relaxed));
+        assert_eq!(q.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+
+        // Passed over for its blob on disk without the manifest: the same.
+        let r = pending("pixel", "on disk");
+        let made = warm_or_make(
+            false,
+            || {
+                r.asked.store(4, Ordering::Relaxed);
+                (None, true)
+            },
+            || r.release_if_unasked(false),
+            || Some("host pipeline"),
+        );
+        assert_eq!(made, Some(Some("host pipeline")));
+        // Made or refused without being passed over: as described.
+        assert_eq!(warm_or_make(false, || (Some(1), false), || panic!("no release"), || panic!("no remake")), Some(Some(1)));
+        assert_eq!(warm_or_make(false, || (None::<u8>, false), || panic!("no release"), || panic!("no remake")), Some(None));
+    }
+
+    /// A pipeline passed over counts as passed over (and as skipped by the
+    /// manifest, if it was) only once released: refused because a draw asked
+    /// meanwhile, it is made after all and counted by neither.
+    #[test]
+    fn a_pipeline_passed_over_is_counted_only_once_released() {
+        for (skip, released, expected) in [
+            (true, true, (true, true)),
+            (false, true, (true, false)),
+            (true, false, (false, false)),
+            (false, false, (false, false)),
+        ] {
+            assert_eq!(passed_over_counted(skip, released), expected, "skip={skip} released={released}");
+        }
+        // Refused, then made: `warm_or_make` returns what it made, so
+        // `Pending::make` never reaches the count.
+        let p = pending("pixel", "refused then made");
+        p.asked.store(1, Ordering::Relaxed);
+        assert_eq!(warm_or_make(true, || panic!("undescribed"), || p.release_if_unasked(false), || Some(1)), Some(Some(1)));
+    }
+
+    /// One kept resident (the world's load, `LARP_KEEP_WORLD_LOAD`, or any
+    /// other reason) is not made only for its blob, so the manifest never
+    /// passes it over unless the commit guard clears retention.
+    #[test]
+    fn a_kept_pipeline_is_never_passed_over_by_the_manifest() {
+        use super::super::manifest::{Mode, Warm, warm_decision};
+        let p = pending("pixel", "world load");
+        p.world.store(true, Ordering::Relaxed);
+        let kept = kept_under_commit_guard(p.world.load(Ordering::Relaxed), false);
+        assert!(!p.needs_blob_only(kept));
+        for mode in [Mode::Off, Mode::On, Mode::Verify] {
+            assert_eq!(warm_decision(mode, p.needs_blob_only(kept), true, true), Warm::Normal, "{mode:?}");
+        }
+        let under_pressure = kept_under_commit_guard(p.world.load(Ordering::Relaxed), true);
+        assert!(p.needs_blob_only(under_pressure));
+        assert_eq!(warm_decision(Mode::On, p.needs_blob_only(under_pressure), true, true), Warm::Skip);
+    }
+
+    #[test]
+    fn a_warm_release_does_not_erase_the_next_maker() {
+        let mut queue = Queue::new();
+        let p = pending("pixel", "released and taken again");
+        assert_eq!(queue.push(&p, QUEUED), Some(true));
+        let taken = queue.pop(3).unwrap();
+        assert!(Arc::ptr_eq(&taken, &p));
+        assert_eq!(p.maker.load(Ordering::SeqCst), 3);
+        assert!(p.release_if_unasked(false));
+        assert_eq!(p.maker.load(Ordering::SeqCst), 0);
+        p.asked.store(5, Ordering::Relaxed);
+        assert_eq!(queue.push(&p, REQUESTED), Some(true));
+        let again = queue.pop(6).unwrap();
+        assert!(Arc::ptr_eq(&again, &p));
+        priority::clear_maker(&p.maker, 3);
+        assert_eq!(p.maker.load(Ordering::SeqCst), 6);
+        priority::clear_maker(&p.maker, 6);
+        assert_eq!(p.maker.load(Ordering::SeqCst), 0);
+    }
+
 }
 
 #[cfg(test)]

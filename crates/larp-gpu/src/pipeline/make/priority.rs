@@ -178,12 +178,13 @@ pub(super) struct Job<'a> {
     pipeline: &'a std::sync::atomic::AtomicU32,
     base: bool,
 }
+pub(super) fn clear_maker(maker: &std::sync::atomic::AtomicU32, id: u32) {
+    let _ = maker.compare_exchange(id, 0, SeqCst, SeqCst);
+}
 impl Drop for Job<'_> {
     fn drop(&mut self) {
         let mut state = self.worker.state();
-        let _ = self
-            .pipeline
-            .compare_exchange(self.worker.id, 0, SeqCst, SeqCst);
+        clear_maker(self.pipeline, self.worker.id);
         state.finish(self.base, own_priority);
     }
 }

@@ -6,7 +6,7 @@
 # stream budget from options.ini, both in the package's folder, at each launch. The shader cache, the
 # game's saves and settings, and the log stay there too: cache\, data\, logs\play.log (written anew at
 # each launch).
-param([switch]$Intro, [switch]$SeriesS, [switch]$Clean, [string]$PresentMonPath, [switch]$OwnedSlabOff, [switch]$PipelineBoostOff)
+param([switch]$Intro, [switch]$SeriesS, [switch]$Clean, [string]$PresentMonPath, [switch]$OwnedSlabOff, [switch]$PipelineBoostOff, [switch]$HeapfeedOff, [switch]$Preload)
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
@@ -46,12 +46,14 @@ $env:LARP_FSR_PATH = Join-Path $bin 'fsr'
 $env:LARP_DS_TRIGGERS = '1'
 $env:LARP_PROMPTS = 'auto'
 $env:LARP_TRAINER = '1'
-if (-not $Clean) {
+if (-not $Clean -and -not $Preload) {
     $env:LARP_CARD_TIMES = '1'
     $env:LARP_PERF_OVERLAY = 'medium'
 }
 if ($OwnedSlabOff) { $env:LARP_OPT_OWNED_SLAB = '0' }
 if ($PipelineBoostOff) { $env:LARP_OPT_PIPELINE_BOOST = '0' }
+if ($HeapfeedOff) { $env:LARP_OPT_HEAPFEED = '0' }
+if ($Preload) { $env:LARP_PRELOAD = '1' }
 $env:LARP_LOG = 'info'
 # Optional: uncomment to enable MFGUnlocker (DLSS FG on RTX 30-series) or HDR10 output:
 # $env:LARP_MFG_UNLOCKER = '1'
@@ -63,14 +65,14 @@ $runId = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid().ToString
 $runDir = Join-Path $here "benchmarks/$runId"
 New-Item -ItemType Directory -Path $runDir -ErrorAction Stop | Out-Null
 $log = Join-Path $runDir 'larp.log'
-$env:LARP_FRAME_CAPTURE = Join-Path $runDir 'title-frames.bin'
+if (-not $Preload) { $env:LARP_FRAME_CAPTURE = Join-Path $runDir 'title-frames.bin' }
 $marks = Join-Path $runDir 'phases.csv'
 function Mark-Phase([string]$Name) {
     [pscustomobject]@{ phase=$Name; qpc=[Diagnostics.Stopwatch]::GetTimestamp(); utc=[DateTime]::UtcNow.ToString('o') } |
         Export-Csv -LiteralPath $marks -NoTypeInformation -Append
 }
 $meta = [ordered]@{
-    mode = $(if ($Clean) { 'clean' } else { 'diagnostic' })
+    mode = $(if ($Preload) { 'preload' } elseif ($Clean) { 'clean' } else { 'diagnostic' })
     started_utc = [DateTime]::UtcNow.ToString('o')
     qpc_frequency = [Diagnostics.Stopwatch]::Frequency
     profile = $(if ($SeriesS) { 'series-s' } else { 'series-x' })
@@ -78,13 +80,14 @@ $meta = [ordered]@{
     stream_budget = $opt['stream_budget']
     owned_slab_requested = $(if ($OwnedSlabOff) { 'off' } else { 'default' })
     pipeline_boost_requested = $(if ($PipelineBoostOff) { 'off' } else { 'default' })
+    heapfeed_requested = $(if ($HeapfeedOff) { 'off' } else { 'default' })
     executable_sha256 = (Get-FileHash -LiteralPath (Join-Path $bin 'larp.exe') -Algorithm SHA256).Hash
 }
 $meta | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $runDir 'metadata.json') -Encoding UTF8
 if (Test-Path (Join-Path $here 'BUILD.txt')) {
     Copy-Item -LiteralPath (Join-Path $here 'BUILD.txt') -Destination (Join-Path $runDir 'BUILD.txt')
 }
-if ($Clean -and -not $PresentMonPath) {
+if ($Clean -and -not $Preload -and -not $PresentMonPath) {
     $cmd = Get-Command presentmon.exe -ErrorAction SilentlyContinue
     if ($cmd) { $PresentMonPath = $cmd.Source }
     else {
@@ -111,7 +114,7 @@ $p = Start-Process -FilePath (Join-Path $bin 'larp.exe') -ArgumentList $args_ -N
 $null = $p.Handle
 $meta['larp_pid'] = $p.Id
 $presentMon = $null
-if ($Clean -and $PresentMonPath) {
+if ($Clean -and -not $Preload -and $PresentMonPath) {
     try {
         $pmArgs = @('--process_id', $p.Id, '--qpc_time', '--v2_metrics', '--track_frame_type',
                     '--no_console_stats', '--terminate_on_proc_exit',
@@ -119,7 +122,7 @@ if ($Clean -and $PresentMonPath) {
         $presentMon = Start-Process -FilePath $PresentMonPath -ArgumentList $pmArgs -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $runDir 'presentmon.stdout.txt') -RedirectStandardError (Join-Path $runDir 'presentmon.stderr.txt')
         $meta['presentmon_pid'] = $presentMon.Id
     } catch { Write-Warning "PresentMon could not start: $_"; $meta['presentmon_error'] = "$_" }
-} elseif ($Clean) { Write-Warning 'PresentMon not found; only internal timings will be recorded.' }
+} elseif ($Clean -and -not $Preload) { Write-Warning 'PresentMon not found; only internal timings will be recorded.' }
 $meta | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $runDir 'metadata.json') -Encoding UTF8
 Write-Host "benchmark folder: $runDir"
 $p.WaitForExit()

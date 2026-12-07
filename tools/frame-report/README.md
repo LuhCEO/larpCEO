@@ -82,3 +82,19 @@ is recorded in metadata; check the Larp log to confirm actual activation.
 For worker-priority A/B tests use `-PipelineBoostOff` for the control. Keep
 shared heaps at the same setting for both runs (e.g. `-OwnedSlabOff`).
 Check activation and cumulative wait/priority counters in Larp's log.
+
+## Cache preload
+
+Use the installed launcher with -Clean -Preload for a dedicated rebuild of
+previously catalogued pipelines. This sets LARP_PRELOAD=1 and does not start
+PresentMon, frame-time capture, card timings or the performance overlay.
+The shader translator invalidates incompatible translations automatically;
+keep the existing created-pipeline catalog. Verify the run log contains
+"pipelines: every queued one is made" and "pipelines: preload done, leaving"
+with blobs_not_written=0, and confirm a normal exit. Newly encountered shaders
+and pipelines may still require compilation later. Do not use preload results
+as gameplay measurements.
+
+For A/B testing the fed-heap fast paths use -HeapfeedOff on the control, with
+all other switches held constant. Fed-heap merging remains disabled during
+card timing or PIX GPU capture.

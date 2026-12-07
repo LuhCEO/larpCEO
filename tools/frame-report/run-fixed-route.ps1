@@ -53,10 +53,22 @@ function Get-TitleWindow {
     $owner = [uint32]0
     if ($hwnd -eq [IntPtr]::Zero -or
         [LarpBenchmarkClose]::GetWindowThreadProcessId($hwnd,[ref]$owner) -eq 0 -or
-        $owner -ne [uint32]$p.Id -or
-        [LarpBenchmarkClose]::GetPropW($hwnd,'larp.wndproc') -eq [IntPtr]::Zero) {
-        throw 'No verified Larp lifecycle-hooked title window; no close sent'
+        $owner -ne [uint32]$p.Id) {
+        throw 'No verified title window owned by benchmark PID; no close sent'
     }
+    # v1.2.4 keeps original procedures in a process-local map, not SetPropW.
+    # Verify the successful hook's exact HWND in this run's own log.
+    # Old installed builds still use the previous property.
+    $hooked = [LarpBenchmarkClose]::GetPropW($hwnd,'larp.wndproc') -ne [IntPtr]::Zero
+    if (!$hooked) {
+        $pattern = 'benchmark: title lifecycle hook installed.*hwnd=' + $hwnd.ToInt64() + '(?:\D|$)'
+        foreach ($log in @((Join-Path $r 'larp.log'),(Join-Path $r 'larp.log.err'))) {
+            if (Test-Path -LiteralPath $log) {
+                if (Select-String -LiteralPath $log -Pattern $pattern -Quiet) { $hooked = $true; break }
+            }
+        }
+    }
+    if (!$hooked) { throw 'No verified Larp lifecycle hook; no close sent' }
     return $hwnd
 }
 $null = Get-TitleWindow
