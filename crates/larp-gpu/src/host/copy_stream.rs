@@ -447,6 +447,17 @@ mod tests {
             (1, 0, 24, 88, 16, 3),
             (0, 0, 12, 199, 4, 0),
         ]);
+        // An empty submission must not signal or consume a new fence value.
+        let initial = host.copy_sent.load(Ordering::Acquire);
+        let initial_signals = COPY_COUNTS[COPY_SIGNAL_COUNT].load(Ordering::Relaxed);
+        host.copy_send_refs(TEST_SUBMISSION, &[]);
+        host.signal_copies();
+        assert_eq!(host.copy_sent.load(Ordering::Acquire), initial);
+        assert_eq!(
+            COPY_COUNTS[COPY_SIGNAL_COUNT].load(Ordering::Relaxed),
+            initial_signals
+        );
+
         for (case, copies) in [direct, mixed].into_iter().enumerate() {
             let dst = [make_card_buffer(), make_card_buffer()];
             let readback = [
@@ -466,7 +477,31 @@ mod tests {
                     len: SIZE as u64,
                 })
                 .collect();
+            let before = host.copy_sent.load(Ordering::Acquire);
+            let signals = COPY_COUNTS[COPY_SIGNAL_COUNT].load(Ordering::Relaxed);
             host.copy_send_refs(TEST_SUBMISSION, &init);
+            assert!(COPIES_UNSIGNALLED.load(Ordering::Relaxed));
+            assert_eq!(host.copy_sent.load(Ordering::Acquire), before);
+            host.signal_copies();
+            let first = before + 1;
+            assert_eq!(host.copy_sent.load(Ordering::Acquire), first);
+            assert!(!COPIES_UNSIGNALLED.load(Ordering::Relaxed));
+            host.signal_copies(); // Empty prep must not enqueue another signal.
+            assert_eq!(host.copy_sent.load(Ordering::Acquire), first);
+            assert_eq!(
+                COPY_COUNTS[COPY_SIGNAL_COUNT].load(Ordering::Relaxed),
+                signals + 1
+            );
+            // The early signal must reach the GPU without any call to
+            // behind_copies or a graphics submission.
+            unsafe {
+                let event = CreateEventW(None, false, false, None).unwrap();
+                host.copy_fence.SetEventOnCompletion(first, event).unwrap();
+                let waited = WaitForSingleObject(event, 10_000);
+                CloseHandle(event).unwrap();
+                assert_eq!(waited, WAIT_OBJECT_0, "early copy-fence completion");
+                assert_eq!(host.copy_fence.GetCompletedValue(), first);
+            }
             let mut expected = [data[0].clone(), data[0].clone()];
             let refs: Vec<_> = copies
                 .iter()
@@ -495,9 +530,45 @@ mod tests {
                 )
             };
             assert_eq!(linear(refs.len(), &info), case == 0, "exercise both paths");
+            // Hold the copy queue at a fence so that the graphics queue
+            // really has to wait for the new uploads, not the earlier value.
+            // A watchdog releases the gate if a regression blocks the CPU.
+            let gate: ID3D12Fence =
+                unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+            unsafe { host.copy_queue.Wait(&gate, 1) }.unwrap();
+            let (cancel, stopped) = std::sync::mpsc::channel::<()>();
+            let watchdog_gate = gate.clone();
+            let watchdog = std::thread::spawn(move || {
+                if stopped
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .is_err()
+                {
+                    let _ = unsafe { watchdog_gate.Signal(1) };
+                }
+            });
             host.copy_send_refs(TEST_SUBMISSION, &refs);
+            assert!(COPIES_UNSIGNALLED.load(Ordering::Relaxed));
+            let second = first + 1;
+            if case == 0 {
+                host.signal_copies();
+                assert_eq!(host.copy_sent.load(Ordering::Acquire), second);
+                assert!(!COPIES_UNSIGNALLED.load(Ordering::Relaxed));
+            } else {
+                // The legacy wait site must still signal uploads that arrive
+                // after the earlier signal, rather than waiting on stale work.
+                assert_eq!(host.copy_sent.load(Ordering::Acquire), first);
+            }
             let graphics = crate::queues::GRAPHICS;
             host.behind_copies(graphics);
+            assert_eq!(host.copy_sent.load(Ordering::Acquire), second);
+            assert_eq!(host.copy_waited.lock().unwrap()[graphics], second);
+            assert!(!COPIES_UNSIGNALLED.load(Ordering::Relaxed));
+            host.behind_copies(graphics);
+            assert_eq!(host.copy_sent.load(Ordering::Acquire), second);
+            assert_eq!(
+                COPY_COUNTS[COPY_SIGNAL_COUNT].load(Ordering::Relaxed),
+                signals + 2
+            );
             let list = host.new_list().unwrap();
             for i in 0..2 {
                 unsafe {
@@ -514,10 +585,25 @@ mod tests {
                 host.queues[graphics].ExecuteCommandLists(&[Some(list.list.cast().unwrap())]);
                 host.queues[graphics].Signal(&fence, 1).unwrap();
                 fence.SetEventOnCompletion(1, event).unwrap();
+                let before_release = WaitForSingleObject(event, 50);
+                assert_eq!(
+                    gate.GetCompletedValue(),
+                    0,
+                    "watchdog released gate prematurely"
+                );
+                gate.Signal(1).unwrap();
+                let _ = cancel.send(());
+                watchdog.join().unwrap();
+                assert_eq!(
+                    before_release,
+                    windows::Win32::Foundation::WAIT_TIMEOUT,
+                    "graphics completed before the copy-queue gate was released"
+                );
                 let waited = WaitForSingleObject(event, 10_000);
                 CloseHandle(event).unwrap();
                 assert_eq!(waited, WAIT_OBJECT_0, "graphics readback fence");
                 assert_eq!(fence.GetCompletedValue(), 1);
+                assert_eq!(host.copy_fence.GetCompletedValue(), second);
                 host.device.GetDeviceRemovedReason().unwrap();
                 for i in 0..2 {
                     let mut ptr = std::ptr::null_mut();
