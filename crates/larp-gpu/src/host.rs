@@ -5660,14 +5660,16 @@ fn touches_other(
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    // dedup_by passes the later element first and removes it on true.
+    // Extend the retained range in place and keep the existing allocation.
+    ranges.dedup_by(|next, prev| {
+        if next.0 <= prev.1 {
+            prev.1 = prev.1.max(next.1);
+            true
+        } else {
+            false
         }
-    }
-    *ranges = out;
+    });
 }
 
 /// `(owner, from, to)` ranges joined per `owner` where they overlap or touch.
@@ -5677,14 +5679,96 @@ fn join_copy_ranges(
 ) {
     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(owner, from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if last.0 == owner && from <= last.2 => last.2 = last.2.max(to),
-            _ => out.push((owner, from, to)),
+    // Never merge distinct owners: the late-write hazard checks need them.
+    ranges.dedup_by(|next, prev| {
+        if next.0 == prev.0 && next.1 <= prev.2 {
+            prev.2 = prev.2.max(next.2);
+            true
+        } else {
+            false
+        }
+    });
+}
+
+#[cfg(test)]
+mod late_range_join_tests {
+    use super::{join_copy_ranges, join_ranges, touches, touches_other};
+
+    #[test]
+    fn joins_reuse_capacity_and_preserve_owner_boundaries() {
+        let mut ranges = Vec::with_capacity(32);
+        let mut owned = Vec::with_capacity(32);
+        let range_ptr = ranges.as_ptr();
+        let owned_ptr = owned.as_ptr();
+        join_ranges(&mut ranges, [(8, 12), (1, 4), (4, 8), (2, 3), (30, 29), (20, 20)]);
+        join_copy_ranges(&mut owned, [(1, 8, 12), (0, 2, 9), (1, 1, 4), (1, 4, 8), (2, 3, 7)]);
+        join_ranges(&mut ranges, [(12, 15), (21, 23), (1, 4)]);
+        join_copy_ranges(&mut owned, [(1, 12, 15), (2, 7, 7), (2, 8, 9), (0, 9, 11)]);
+        assert_eq!(ranges, [(1, 15), (21, 23)]);
+        assert_eq!(owned, [(0, 2, 11), (1, 1, 15), (2, 3, 7), (2, 8, 9)]);
+        assert_eq!(ranges.as_ptr(), range_ptr);
+        assert_eq!(owned.as_ptr(), owned_ptr);
+        assert!(!touches(&ranges, 15, 21));
+        assert!(touches_other(&ranges, &owned, 1, 3, 4));
+        assert!(!touches_other(&ranges, &owned, 1, 12, 15));
+        join_ranges(&mut ranges, []);
+        join_copy_ranges(&mut owned, []);
+        assert_eq!(ranges.as_ptr(), range_ptr);
+        assert_eq!(owned.as_ptr(), owned_ptr);
+    }
+
+    #[test]
+    fn incremental_joins_match_allocating_reference() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut ranges = Vec::new();
+        let mut owned = Vec::new();
+        let mut expected = Vec::<(usize, usize)>::new();
+        let mut expected_owned = Vec::<(usize, usize, usize)>::new();
+        for batch in 0..160 {
+            let mut more = Vec::new();
+            let mut more_owned = Vec::new();
+            for _ in 0..batch % 23 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let from = (seed % 2048) as usize;
+                let to = if seed & 16 == 0 { from.saturating_sub(1) } else { from + ((seed >> 16) % 32) as usize };
+                let owner = ((seed >> 32) % 8) as usize;
+                more.push((from, to));
+                more_owned.push((owner, from, to));
+            }
+            expected.extend(more.iter().copied().filter(|r| r.0 < r.1));
+            expected.sort_unstable();
+            let mut out = Vec::<(usize, usize)>::new();
+            for (from, to) in expected {
+                match out.last_mut() {
+                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                    _ => out.push((from, to)),
+                }
+            }
+            expected = out;
+            expected_owned.extend(more_owned.iter().copied().filter(|r| r.1 < r.2));
+            expected_owned.sort_unstable();
+            let mut out = Vec::<(usize, usize, usize)>::new();
+            for (owner, from, to) in expected_owned {
+                match out.last_mut() {
+                    Some(last) if last.0 == owner && from <= last.2 => last.2 = last.2.max(to),
+                    _ => out.push((owner, from, to)),
+                }
+            }
+            expected_owned = out;
+            join_ranges(&mut ranges, more);
+            join_copy_ranges(&mut owned, more_owned);
+            assert_eq!(ranges, expected);
+            assert_eq!(owned, expected_owned);
+            if batch % 40 == 39 {
+                ranges.clear();
+                owned.clear();
+                expected.clear();
+                expected_owned.clear();
+            }
         }
     }
-    *ranges = out;
 }
 
 /// Whether anything is in the air.
