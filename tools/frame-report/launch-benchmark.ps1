@@ -6,11 +6,21 @@
 # stream budget from options.ini, both in the package's folder, at each launch. The shader cache, the
 # game's saves and settings, and the log stay there too: cache\, data\, logs\play.log (written anew at
 # each launch).
-param([switch]$Intro, [switch]$SeriesS, [switch]$Clean, [string]$PresentMonPath, [switch]$OwnedSlabOff, [switch]$PipelineBoostOff, [switch]$HeapfeedOff, [switch]$Preload, [switch]$PixTiming)
+param([switch]$Intro, [switch]$SeriesS, [switch]$Clean, [string]$PresentMonPath, [switch]$OwnedSlabOff, [switch]$PipelineBoostOff, [switch]$HeapfeedOff, [switch]$Preload, [switch]$PixTiming, [switch]$StockV124)
 $ErrorActionPreference = 'Stop'
 if ($PixTiming -and (!$Clean -or $Preload)) { throw '-PixTiming requires -Clean and cannot be combined with -Preload' }
 $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
+$exeHash = (Get-FileHash -LiteralPath (Join-Path $bin 'larp.exe') -Algorithm SHA256).Hash
+$stockHash = '81C91BD9CB52651537B29D1D1E05B83B15B553514357D7AD21EEED4DB2C8F897'
+if ($StockV124) {
+    if ($exeHash -ne $stockHash -or !$Clean -or $SeriesS -or $PixTiming -or
+        $OwnedSlabOff -or $PipelineBoostOff -or $HeapfeedOff) {
+        throw 'Stock comparison requires the verified original NVIDIA v1.2.4 binary, -Clean, Series X and no local optimization overrides'
+    }
+} elseif ($exeHash -eq $stockHash) {
+    throw 'Verified stock v1.2.4 executable: explicitly request -StockV124'
+}
 
 $gameFile = Join-Path $here 'game-dir.txt'
 if (-not (Test-Path $gameFile)) { throw 'no game-dir.txt: run configure.cmd first' }
@@ -68,13 +78,14 @@ $runId = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid().ToString
 $runDir = Join-Path $here "benchmarks/$runId"
 New-Item -ItemType Directory -Path $runDir -ErrorAction Stop | Out-Null
 $log = Join-Path $runDir 'larp.log'
-if (-not $Preload) { $env:LARP_FRAME_CAPTURE = Join-Path $runDir 'title-frames.bin' }
+if (-not $Preload -and -not $StockV124) { $env:LARP_FRAME_CAPTURE = Join-Path $runDir 'title-frames.bin' }
 $marks = Join-Path $runDir 'phases.csv'
 function Mark-Phase([string]$Name) {
     [pscustomobject]@{ phase=$Name; qpc=[Diagnostics.Stopwatch]::GetTimestamp(); utc=[DateTime]::UtcNow.ToString('o') } |
         Export-Csv -LiteralPath $marks -NoTypeInformation -Append
 }
 $meta = [ordered]@{
+    stock_v124 = [bool]$StockV124
     mode = $(if ($Preload) { 'preload' } elseif ($PixTiming) { 'pix-timing-diagnostic' } elseif ($Clean) { 'clean' } else { 'diagnostic' })
     started_utc = [DateTime]::UtcNow.ToString('o')
     qpc_frequency = [Diagnostics.Stopwatch]::Frequency
@@ -85,10 +96,14 @@ $meta = [ordered]@{
     pipeline_boost_requested = $(if ($PipelineBoostOff) { 'off' } else { 'default' })
     pix_markers_requested = [bool]$PixTiming
     heapfeed_requested = $(if ($HeapfeedOff) { 'off' } else { 'default' })
-    executable_sha256 = (Get-FileHash -LiteralPath (Join-Path $bin 'larp.exe') -Algorithm SHA256).Hash
+    executable_sha256 = $exeHash
 }
 $meta | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $runDir 'metadata.json') -Encoding UTF8
-if (Test-Path (Join-Path $here 'BUILD.txt')) {
+if ($StockV124) {
+    @('Official unmodified LarpCity v1.2.4 Windows NVIDIA', 'Release: https://github.com/larpcity/larp/releases/tag/v1.2.4',
+        "SHA256: $exeHash", 'PresentMon-only benchmark; no internal title-frame stream or local optimization overrides') |
+        Set-Content -LiteralPath (Join-Path $runDir 'BUILD.txt') -Encoding ASCII
+} elseif (Test-Path (Join-Path $here 'BUILD.txt')) {
     Copy-Item -LiteralPath (Join-Path $here 'BUILD.txt') -Destination (Join-Path $runDir 'BUILD.txt')
 }
 if ($Clean -and -not $Preload -and -not $PresentMonPath) {

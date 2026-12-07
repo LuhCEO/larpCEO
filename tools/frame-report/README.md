@@ -114,3 +114,20 @@ and context-switch call stacks disabled. Capture command QPC envelopes
 are stored separately from the route marks; actual capture durations
 come from PIX. A failed or late capture is not a clean FPS result.
 The route timer still uses the verified normal title shutdown path.
+
+## Official stock v1.2.4 comparison
+
+For the exact verified NVIDIA v1.2.4 release executable installed in bin,
+use -Clean -StockV124, with -Preload first if needed. The launcher checks
+the stock executable SHA-256 and refuses local optimization overrides.
+It records stock metadata and PresentMon only, not a title-frame stream.
+Use run-fixed-route.ps1 -StockManualClose with the same run directory.
+At the 120-second endpoint, the timer marks the end and attempts an audible
+cue; close the title normally with Alt+F4 or the window's close button.
+No automatic SC_CLOSE is sent because this release does not log successful
+lifecycle hook installation. The same PID/recorder identities, exit codes,
+and suspend/save log are still checked. Compare consecutive Application
+present timestamps with both endpoints inside the marked interval, on the
+same swapchain; cross-check the candidate against its internal frame stream.
+Do not mix diagnostics, generated frames, or post-route/manual-close time
+into the comparison. Restore the tested development executable afterward.
