@@ -459,16 +459,23 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 }
 
 /// Ranges in order, those that overlap or touch as one.
-pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+pub(crate) fn joined<T: Copy + Ord>(mut ranges: Vec<(T, T)>) -> Vec<(T, T)> {
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    // Compact the sorted ranges in their own allocation. The write index
+    // never passes the read index, so no unread range can be overwritten.
+    let mut kept = 0;
+    for read in 0..ranges.len() {
+        let (from, to) = ranges[read];
+        if kept != 0 && from <= ranges[kept - 1].1 {
+            let last = &mut ranges[kept - 1].1;
+            *last = (*last).max(to);
+        } else {
+            ranges[kept] = (from, to);
+            kept += 1;
         }
     }
-    out
+    ranges.truncate(kept);
+    ranges
 }
 
 /// A declared range of a copy in the card's memory, as the compare on the
@@ -4938,6 +4945,52 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joined_compacts_in_place_and_matches_reference() {
+        fn reference<T: Copy + Ord>(mut ranges: Vec<(T, T)>) -> Vec<(T, T)> {
+            ranges.sort_unstable();
+            let mut out: Vec<(T, T)> = Vec::new();
+            for (from, to) in ranges {
+                match out.last_mut() {
+                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                    _ => out.push((from, to)),
+                }
+            }
+            out
+        }
+        let cases = [
+            vec![],
+            vec![(5u64, 5)],
+            vec![(8, 12), (0, 4), (4, 8), (2, 3)],
+            vec![(10, 20), (0, 5), (10, 20), (12, 15), (21, 23)],
+            vec![(u64::MAX - 3, u64::MAX), (u64::MAX, u64::MAX)],
+        ];
+        for ranges in cases {
+            let expected = reference(ranges.clone());
+            let ptr = ranges.as_ptr();
+            let got = joined(ranges);
+            assert_eq!(got, expected);
+            assert_eq!(got.as_ptr(), ptr);
+        }
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        for count in 0..128usize {
+            let mut ranges = Vec::new();
+            for _ in 0..count {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let from = (seed % 256) as usize;
+                let to = from + ((seed >> 16) % 32) as usize;
+                ranges.push((from, to));
+            }
+            let expected = reference(ranges.clone());
+            let ptr = ranges.as_ptr();
+            let got = joined(ranges);
+            assert_eq!(got, expected);
+            assert_eq!(got.as_ptr(), ptr);
+        }
+    }
 
     #[test]
     fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {
