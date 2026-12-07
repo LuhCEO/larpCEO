@@ -4330,11 +4330,14 @@ void comp_main()
         uint _15587 = min(asuint(asfloat(_54.Load<uint>((_260 >> 2u) * 4 + 0))), NULL_SLOT);
         bool _15594 = ((_15535 >> 21u) & 1u) != 0u;
         uint _15600 = min(asuint(asfloat(_54.Load<uint>((_180 >> 2u) * 4 + 0))), NULL_SLOT);
-        heap_rwtex2d_float(_15587)[uint2(_287, _286)] = asfloat(_15581 ? 2u : 0u).x;
-        float4 _15611 = heap_rwtex2d_float(_15587)[uint2(_287, _286)].xxxx;
-        uint _15614 = asuint(_15611.x);
         uint _15617 = (asuint(asfloat(heap_srv_raw(_15600).Load<uint>(shifted(_15600, (min((_209 + 52u), 2147483584u) >> 2u) * 4 + 0)))) >> 16u) & 511u;
-        heap_rwtex2d_float(_15587)[uint2(_287, _286)] = asfloat(_15614 | (16u & _304)).x;
+        // A wave covers four tiles; _382 enumerates each tile's eight lanes.
+        // Keep the pre-OR flag for the later reconstruction loop.
+        uint _15614 = _15581 ? 2u : 0u;
+        if (0u == _382)
+        {
+            heap_rwtex2d_float(_15587)[uint2(_287, _286)] = asfloat(_15614 | (16u & _304)).x;
+        }
         uint _15622 = _15581 ? 0u : 1065353216u;
         uint _15625 = (WaveGetLaneIndex() & 3u) << 1u;
         uint _15629 = WaveGetLaneIndex() & 4294967292u;
