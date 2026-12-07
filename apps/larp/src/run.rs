@@ -36,6 +36,20 @@ pub fn run(
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = larp_hle::runtime::Title::from_manifest(&manifest);
     let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
+    // This build's rules correct only the experimentally verified High-quality
+    // atlas format. Do not start the title on a different setting, or silently
+    // use this candidate for ordinary gameplay.
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    if execute {
+        anyhow::ensure!(
+            std::env::var("LARP_EXPERIMENTAL_LOCAL_SHADOW_MASK").as_deref() == Ok("1")
+                && title.id == 0x7952_987a
+                && console == Some(Console::SeriesX)
+                && larp_hle::settings::layer_value(&settings, "rt_local_shadows").as_deref() == Some("high"),
+            "experimental local-shadow mask build: requires explicit LARP_EXPERIMENTAL_LOCAL_SHADOW_MASK=1, Series X, rt_local_shadows=high and the supported title"
+        );
+        tracing::warn!("experimental local-shadow mask decoding enabled for High-only visual testing; do not change shadow quality during this run");
+    }
     let keep = larp_hle::settings::layer_value(&settings, "keep_graphics_pipelines");
     let keep_env = std::env::var_os("LARP_KEEP_GRAPHICS_PIPELINES");
     larp_hle::modules::d3d12x::configure_graphics_pipeline_residency(keep_graphics_pipelines(

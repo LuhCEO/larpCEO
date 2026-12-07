@@ -44,6 +44,8 @@ tracy = ["larp-tracy/tracy"]
 # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["larp-hle/aftermath"]
+# Deliberate opt-in for the #2806 High-only shader experiment.
+experimental-local-shadow-mask = ["larp-shader/experimental-local-shadow-mask"]
 
 [lints]
 workspace = true

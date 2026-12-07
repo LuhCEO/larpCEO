@@ -43,6 +43,52 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     0xBF8E_FFFF, // +0x84 s_sleep 0xffff
     0x8100_0481, // +0x88 s_add_i32 s0, 1, s4 (src_pops_exiting_wave_id for the 1)
 ];
+// #2806, experimental High-only mask decode. The PoissonDisc writer's
+// R8_UINT atlas stores class:2 | sqrt(visibility):6; the TL_PS consumer
+// treats the full byte as linear visibility. A capture matched the same
+// atlas/table resources on both sides, including 64 byte-identical comparisons.
+//
+// Only the atlas-loaded full-byte arm changes: q = byte & 63, v = q*q/3969.
+// The integer square is exact (0..3969); one float conversion and multiply
+// retain all 64 values, including exact 0 and 1. The preceding constant-tile
+// arm, light strength, other material math, and temporal history are untouched.
+// Hoist identical vmcnt(0) waits before the scalar branch (no SCC change).
+// For the R8_UINT atlas, the old four-bit high extraction equals shifting
+// right by 4; the following byte conversion therefore retains exactly the
+// original nibble. This gives one dword for the additional full-byte decode.
+// Both branches keep their original two destination registers and join;
+// no branch targets enter the replaced interval except its own nibble arm.
+// This experimental build must not be used with Low/default or mixed
+// full-byte formats; the application requires explicit opt-in and High.
+#[cfg(feature = "experimental-local-shadow-mask")]
+const fn local_mask_words(b: u32, lo: u32, hi_out: u32, lo_out: u32) -> [u32; 17] {
+    const fn vop2(op: u32, dst: u32, src0: u32, src1: u32) -> u32 {
+        op | (dst << 17) | (src1 << 9) | src0
+    }
+    const fn vop1(op: u32, dst: u32, src0: u32) -> u32 {
+        op | (dst << 17) | src0
+    }
+    [
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xBF84_0007, // s_cbranch_scc0 +7 (packed-nibble arm)
+        vop2(0x3600_0000, b, 128 + 63, b), // v_and_b32 b, 63, b
+        vop2(0x1600_0000, b, 256 + b, b), // v_mul_u32_u24 b, b, b
+        vop1(0x7E00_0C00, b, 256 + b), // v_cvt_f32_u32 b, b
+        vop2(0x0E00_0000, hi_out, 255, b), // v_mul_legacy_f32 hi_out, 1/3969, b
+        0x3984_1883, // f32(1/3969)
+        vop1(0x7E00_0200, lo_out, 256 + hi_out), // v_mov_b32 lo_out, hi_out
+        0xBF82_0008, // s_branch +8 (join)
+        vop2(0x3600_0000, lo, 128 + 15, b), // v_and_b32 lo, 15, b
+        vop2(0x2C00_0000, b, 128 + 4, b), // v_lshrrev_b32 b, 4, b (R8_UINT)
+        vop1(0x7E00_2200, lo, 256 + lo), // v_cvt_f32_ubyte0 lo, lo
+        vop1(0x7E00_2200, b, 256 + b), // v_cvt_f32_ubyte0 b, b
+        vop2(0x0E00_0000, lo_out, 255, lo), // v_mul_legacy_f32 lo_out, 1/15, lo
+        0x3D88_8889,
+        vop2(0x0E00_0000, hi_out, 255, b), // v_mul_legacy_f32 hi_out, 1/15, b
+        0x3D88_8889,
+    ]
+}
+
 &[
     // CS_DefragHeap_ComputeRelocations: thread groups of 128, two console waves, LDS.
     //
@@ -750,5 +796,469 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             // 1d8 s_nop 0
         ],
     },
+
+    // Inspected TL_PS material variants with the same 17-dword mask read.
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 17024, fnv: 0xeeef36bbfdc2be68, from: 0x1d94, to: 0x1dd8, every_host: true, words: &local_mask_words(68, 71, 72, 73) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 18176, fnv: 0x8bc04b47744a88c5, from: 0x1e14, to: 0x1e58, every_host: true, words: &local_mask_words(72, 73, 76, 77) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 18304, fnv: 0x9250fca21b9594d4, from: 0x230c, to: 0x2350, every_host: true, words: &local_mask_words(93, 100, 101, 102) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 18560, fnv: 0x29e60ae3a3d798ba, from: 0x1efc, to: 0x1f40, every_host: true, words: &local_mask_words(75, 76, 77, 79) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 18688, fnv: 0xa5e2f621ae47113a, from: 0x1ddc, to: 0x1e20, every_host: true, words: &local_mask_words(70, 71, 74, 75) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 19072, fnv: 0x1a951e65487620f1, from: 0x209c, to: 0x20e0, every_host: true, words: &local_mask_words(89, 90, 91, 93) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 19136, fnv: 0x2596e9cd35933d04, from: 0x1f2c, to: 0x1f70, every_host: true, words: &local_mask_words(77, 78, 80, 81) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 19456, fnv: 0xd99064fc650eb70f, from: 0x1eac, to: 0x1ef0, every_host: true, words: &local_mask_words(75, 76, 77, 78) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 19520, fnv: 0x1ed4402a6bf28fff, from: 0x20cc, to: 0x2110, every_host: true, words: &local_mask_words(86, 87, 88, 92) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 19584, fnv: 0x71f9e0e6e58179a4, from: 0x2034, to: 0x2078, every_host: true, words: &local_mask_words(80, 81, 82, 83) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 19840, fnv: 0xd9a6276d971a0284, from: 0x202c, to: 0x2070, every_host: true, words: &local_mask_words(79, 82, 87, 88) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 20096, fnv: 0x5047632c1d60149c, from: 0x2544, to: 0x2588, every_host: true, words: &local_mask_words(101, 105, 106, 107) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 20096, fnv: 0x963ff6595ae43b1b, from: 0x21b4, to: 0x21f8, every_host: true, words: &local_mask_words(81, 83, 84, 85) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 20160, fnv: 0x0d865977adbcb475, from: 0x22e4, to: 0x2328, every_host: true, words: &local_mask_words(103, 104, 105, 108) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 20160, fnv: 0xab0bc80f7932b6a0, from: 0x25a4, to: 0x25e8, every_host: true, words: &local_mask_words(103, 110, 111, 113) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 20224, fnv: 0xfa23eef901709f9f, from: 0x21fc, to: 0x2240, every_host: true, words: &local_mask_words(82, 83, 85, 86) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 20352, fnv: 0x4d0e7a7b58eb2120, from: 0x2aa4, to: 0x2ae8, every_host: true, words: &local_mask_words(68, 71, 72, 73) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 20736, fnv: 0xad91cff647f89cda, from: 0x215c, to: 0x21a0, every_host: true, words: &local_mask_words(90, 91, 92, 96) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 20864, fnv: 0x3de9b1ef760615ea, from: 0x1ec4, to: 0x1f08, every_host: true, words: &local_mask_words(73, 74, 78, 79) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 20928, fnv: 0xaa9011846b3bc20e, from: 0x1fc4, to: 0x2008, every_host: true, words: &local_mask_words(82, 83, 86, 88) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 20928, fnv: 0xf7e268a291c01c72, from: 0x1e44, to: 0x1e88, every_host: true, words: &local_mask_words(79, 80, 81, 83) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 21248, fnv: 0xe4d818095dc67b7d, from: 0x2254, to: 0x2298, every_host: true, words: &local_mask_words(81, 83, 85, 86) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 21312, fnv: 0xe7a356a3b9a3dfae, from: 0x229c, to: 0x22e0, every_host: true, words: &local_mask_words(86, 87, 90, 91) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 21376, fnv: 0xa9b365a742685fee, from: 0x25cc, to: 0x2610, every_host: true, words: &local_mask_words(85, 91, 93, 94) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 21440, fnv: 0x9647c0449d4f274a, from: 0x286c, to: 0x28b0, every_host: true, words: &local_mask_words(68, 71, 74, 75) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 21440, fnv: 0xf3949ba127773d57, from: 0x261c, to: 0x2660, every_host: true, words: &local_mask_words(98, 100, 101, 102) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 21632, fnv: 0xd3b5b8bdc288ebaa, from: 0x2bbc, to: 0x2c00, every_host: true, words: &local_mask_words(72, 73, 76, 77) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 21696, fnv: 0x1a2842f6994092e1, from: 0x2234, to: 0x2278, every_host: true, words: &local_mask_words(85, 87, 88, 89) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 21696, fnv: 0xf094ea7e7f228e36, from: 0x239c, to: 0x23e0, every_host: true, words: &local_mask_words(87, 88, 92, 93) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 21760, fnv: 0xe1e05e40559b7683, from: 0x309c, to: 0x30e0, every_host: true, words: &local_mask_words(93, 100, 101, 102) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 21824, fnv: 0x485f490bd45102f7, from: 0x2794, to: 0x27d8, every_host: true, words: &local_mask_words(100, 105, 106, 108) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 22080, fnv: 0x8ac79d217069565d, from: 0x2cb4, to: 0x2cf8, every_host: true, words: &local_mask_words(75, 76, 77, 79) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 22144, fnv: 0x2d36b6a00f3ba473, from: 0x24f4, to: 0x2538, every_host: true, words: &local_mask_words(100, 101, 102, 106) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 22144, fnv: 0x47552cdb61b9ab79, from: 0x1ffc, to: 0x2040, every_host: true, words: &local_mask_words(75, 78, 83, 84) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 22272, fnv: 0x1cbe1e18f5a0fcda, from: 0x23b4, to: 0x23f8, every_host: true, words: &local_mask_words(91, 92, 94, 95) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 22272, fnv: 0x4fe51f67b5ead755, from: 0x2bd4, to: 0x2c18, every_host: true, words: &local_mask_words(70, 71, 74, 75) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 22656, fnv: 0x1d45b32930c89021, from: 0x28ec, to: 0x2930, every_host: true, words: &local_mask_words(71, 74, 78, 79) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 22656, fnv: 0x414391764bd69249, from: 0x257c, to: 0x25c0, every_host: true, words: &local_mask_words(100, 101, 101, 104) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 22656, fnv: 0xb189702082e0aa55, from: 0x2ec4, to: 0x2f08, every_host: true, words: &local_mask_words(89, 90, 91, 93) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 22720, fnv: 0xedb103dc43b25042, from: 0x2494, to: 0x24d8, every_host: true, words: &local_mask_words(94, 95, 97, 98) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 22912, fnv: 0xd7d16189efb9ae2d, from: 0x2e14, to: 0x2e58, every_host: true, words: &local_mask_words(97, 103, 104, 105) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 23040, fnv: 0x25b4d4bfef4c8a0e, from: 0x2e94, to: 0x2ed8, every_host: true, words: &local_mask_words(77, 78, 80, 81) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 23040, fnv: 0xaac842ae83dfacfd, from: 0x2424, to: 0x2468, every_host: true, words: &local_mask_words(91, 94, 98, 99) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 23168, fnv: 0x134cd8918d037ae2, from: 0x275c, to: 0x27a0, every_host: true, words: &local_mask_words(116, 118, 118, 121) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 23168, fnv: 0x3268a92bca690772, from: 0x2a24, to: 0x2a68, every_host: true, words: &local_mask_words(75, 76, 77, 78) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 23296, fnv: 0xb09bb81a60b553d0, from: 0x28bc, to: 0x2900, every_host: true, words: &local_mask_words(70, 74, 77, 78) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 23360, fnv: 0x1e51aabb587fbc53, from: 0x264c, to: 0x2690, every_host: true, words: &local_mask_words(93, 94, 99, 100) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 23360, fnv: 0xf62d50e6e29634de, from: 0x2fec, to: 0x3030, every_host: true, words: &local_mask_words(86, 87, 88, 92) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 23488, fnv: 0x3049a7540aedeb37, from: 0x2e5c, to: 0x2ea0, every_host: true, words: &local_mask_words(75, 76, 77, 78) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 23552, fnv: 0x1c8e5b34b4af6eda, from: 0x2fdc, to: 0x3020, every_host: true, words: &local_mask_words(80, 81, 82, 83) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 23552, fnv: 0xa7faf77f079ac446, from: 0x215c, to: 0x21a0, every_host: true, words: &local_mask_words(85, 89, 90, 91) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 23552, fnv: 0xbd08996b1d93dfc1, from: 0x2324, to: 0x2368, every_host: true, words: &local_mask_words(85, 87, 89, 90) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 23616, fnv: 0x105fd93d0d443d0a, from: 0x32f4, to: 0x3338, every_host: true, words: &local_mask_words(101, 105, 106, 107) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 23616, fnv: 0x828d1e92d80cfea5, from: 0x2ba4, to: 0x2be8, every_host: true, words: &local_mask_words(89, 90, 91, 92) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 23616, fnv: 0xc66556ce47f13ac2, from: 0x3334, to: 0x3378, every_host: true, words: &local_mask_words(103, 110, 111, 113) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 23616, fnv: 0xdb3c896eef615443, from: 0x2a1c, to: 0x2a60, every_host: true, words: &local_mask_words(76, 79, 82, 84) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 23808, fnv: 0x187fb3a14fc98d33, from: 0x25e4, to: 0x2628, every_host: true, words: &local_mask_words(101, 102, 102, 106) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 23872, fnv: 0x0c4261c82e0fc0aa, from: 0x2adc, to: 0x2b20, every_host: true, words: &local_mask_words(79, 81, 85, 87) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 23872, fnv: 0x597bdfc7afd64943, from: 0x2354, to: 0x2398, every_host: true, words: &local_mask_words(88, 89, 90, 91) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 24000, fnv: 0xad9ff60956e553ce, from: 0x22b4, to: 0x22f8, every_host: true, words: &local_mask_words(90, 91, 92, 96) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 24064, fnv: 0x54c6f0d8e4e8fd3c, from: 0x2994, to: 0x29d8, every_host: true, words: &local_mask_words(74, 75, 76, 77) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 24064, fnv: 0xa20054f7a49e1623, from: 0x2424, to: 0x2468, every_host: true, words: &local_mask_words(97, 98, 99, 100) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 24064, fnv: 0xa2f5f45ce2adbbc4, from: 0x3134, to: 0x3178, every_host: true, words: &local_mask_words(82, 83, 85, 86) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 24064, fnv: 0xec96a6edb13aefd3, from: 0x2164, to: 0x21a8, every_host: true, words: &local_mask_words(84, 89, 90, 91) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 24128, fnv: 0x11568410e684bfa0, from: 0x326c, to: 0x32b0, every_host: true, words: &local_mask_words(103, 104, 105, 108) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 24128, fnv: 0x8879d4d106172271, from: 0x2bdc, to: 0x2c20, every_host: true, words: &local_mask_words(86, 90, 93, 95) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 24320, fnv: 0xded5d6412c14de21, from: 0x26c4, to: 0x2708, every_host: true, words: &local_mask_words(92, 93, 94, 99) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 24384, fnv: 0xc395ce5008da32d6, from: 0x3264, to: 0x32a8, every_host: true, words: &local_mask_words(81, 83, 84, 85) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 24448, fnv: 0x3053d862dab6d881, from: 0x2c5c, to: 0x2ca0, every_host: true, words: &local_mask_words(82, 83, 84, 85) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 24448, fnv: 0x382b6a2417634b33, from: 0x29fc, to: 0x2a40, every_host: true, words: &local_mask_words(104, 107, 108, 109) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 24448, fnv: 0xe2057a02d5c413f1, from: 0x2bf4, to: 0x2c38, every_host: true, words: &local_mask_words(79, 80, 81, 83) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 24512, fnv: 0x35a0ca20a088cb75, from: 0x2b44, to: 0x2b88, every_host: true, words: &local_mask_words(84, 85, 89, 90) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 24576, fnv: 0xd756d4f0768a2197, from: 0x2ab4, to: 0x2af8, every_host: true, words: &local_mask_words(110, 111, 116, 117) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 24640, fnv: 0x47c174bbd1ba3d59, from: 0x2dac, to: 0x2df0, every_host: true, words: &local_mask_words(102, 106, 109, 110) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 24832, fnv: 0x8a5c6a05851b9ef3, from: 0x2bec, to: 0x2c30, every_host: true, words: &local_mask_words(114, 117, 118, 119) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 25088, fnv: 0xf673a3d479b92116, from: 0x3274, to: 0x32b8, every_host: true, words: &local_mask_words(90, 91, 92, 96) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 25152, fnv: 0x1fc4c41e353d18d6, from: 0x2964, to: 0x29a8, every_host: true, words: &local_mask_words(76, 77, 78, 79) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 25280, fnv: 0x32248033576b411d, from: 0x28ec, to: 0x2930, every_host: true, words: &local_mask_words(79, 80, 81, 83) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 25280, fnv: 0x329ab2a5ecddcd64, from: 0x2c3c, to: 0x2c80, every_host: true, words: &local_mask_words(89, 93, 96, 97) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 25280, fnv: 0x8d2ddedeab2a5c55, from: 0x2464, to: 0x24a8, every_host: true, words: &local_mask_words(91, 93, 94, 95) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 25344, fnv: 0x4fb7e79d190ba555, from: 0x325c, to: 0x32a0, every_host: true, words: &local_mask_words(86, 87, 90, 91) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 25408, fnv: 0x2b69b6f2d33a1e02, from: 0x35ec, to: 0x3630, every_host: true, words: &local_mask_words(79, 82, 87, 88) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 25408, fnv: 0x94d28a6754ef08c3, from: 0x359c, to: 0x35e0, every_host: true, words: &local_mask_words(85, 91, 93, 94) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 25472, fnv: 0x3725471ee8f3252b, from: 0x2a9c, to: 0x2ae0, every_host: true, words: &local_mask_words(84, 85, 86, 87) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 25664, fnv: 0x6b1d87240d755a16, from: 0x30a4, to: 0x30e8, every_host: true, words: &local_mask_words(99, 100, 101, 102) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 25664, fnv: 0xb220a87b43254719, from: 0x2cd4, to: 0x2d18, every_host: true, words: &local_mask_words(81, 82, 83, 84) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 25728, fnv: 0xbb9c00a1b5cd87b9, from: 0x335c, to: 0x33a0, every_host: true, words: &local_mask_words(87, 88, 92, 93) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 25792, fnv: 0x2c1ca0fa7235c9d4, from: 0x3234, to: 0x3278, every_host: true, words: &local_mask_words(85, 87, 88, 89) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 25792, fnv: 0xbbafe403b0f50e4e, from: 0x3754, to: 0x3798, every_host: true, words: &local_mask_words(98, 100, 101, 102) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 25856, fnv: 0x84323ef9249bda93, from: 0x2dd4, to: 0x2e18, every_host: true, words: &local_mask_words(131, 132, 135, 136) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 25920, fnv: 0xad7b2ddd32a34960, from: 0x30bc, to: 0x3100, every_host: true, words: &local_mask_words(91, 93, 96, 99) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 26048, fnv: 0x4e81b3035e5970d6, from: 0x351c, to: 0x3560, every_host: true, words: &local_mask_words(81, 83, 85, 86) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 26176, fnv: 0xb6df26d743cdb6cf, from: 0x2f2c, to: 0x2f70, every_host: true, words: &local_mask_words(131, 132, 135, 136) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 26240, fnv: 0x6f04ff825a4781fd, from: 0x3524, to: 0x3568, every_host: true, words: &local_mask_words(100, 101, 102, 106) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 26240, fnv: 0x80a11fa7ebf4deb9, from: 0x38f4, to: 0x3938, every_host: true, words: &local_mask_words(100, 105, 106, 108) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 26304, fnv: 0xe85932623b09112b, from: 0x323c, to: 0x3280, every_host: true, words: &local_mask_words(102, 105, 106, 108) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 26368, fnv: 0xde637d4e4663fc81, from: 0x2ac4, to: 0x2b08, every_host: true, words: &local_mask_words(80, 81, 82, 83) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 26432, fnv: 0x9431cc1cea695686, from: 0x34c4, to: 0x3508, every_host: true, words: &local_mask_words(72, 73, 77, 78) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 26496, fnv: 0xaaf64e6f89d6fc76, from: 0x25d4, to: 0x2618, every_host: true, words: &local_mask_words(97, 98, 98, 107) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 26560, fnv: 0x92c158a0fee62cab, from: 0x3c54, to: 0x3c98, every_host: true, words: &local_mask_words(68, 71, 74, 75) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 26624, fnv: 0x12a77bd3807e2b54, from: 0x35ec, to: 0x3630, every_host: true, words: &local_mask_words(81, 82, 84, 87) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 26752, fnv: 0xfacd893c75a68203, from: 0x3534, to: 0x3578, every_host: true, words: &local_mask_words(91, 92, 94, 95) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 27008, fnv: 0x1eb1e8ecffeec638, from: 0x25b4, to: 0x25f8, every_host: true, words: &local_mask_words(97, 98, 98, 104) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 27072, fnv: 0x741745b2c91a8dd2, from: 0x36ac, to: 0x36f0, every_host: true, words: &local_mask_words(100, 101, 101, 104) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 27264, fnv: 0x9e47c0c2718b297d, from: 0x364c, to: 0x3690, every_host: true, words: &local_mask_words(94, 95, 97, 98) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 27392, fnv: 0x9eee9588a8a3fa70, from: 0x313c, to: 0x3180, every_host: true, words: &local_mask_words(83, 86, 90, 91) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 27712, fnv: 0x32784e232f7ca56c, from: 0x38fc, to: 0x3940, every_host: true, words: &local_mask_words(116, 118, 118, 121) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 27904, fnv: 0xe1e5b920576d194a, from: 0x3d7c, to: 0x3dc0, every_host: true, words: &local_mask_words(71, 74, 78, 79) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 27968, fnv: 0x456d2cf64c23458f, from: 0x324c, to: 0x3290, every_host: true, words: &local_mask_words(90, 91, 92, 96) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 27968, fnv: 0x6bfe1097ddcf2d2a, from: 0x2c34, to: 0x2c78, every_host: true, words: &local_mask_words(89, 95, 96, 97) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 28096, fnv: 0xef7e8a8226c89f21, from: 0x426c, to: 0x42b0, every_host: true, words: &local_mask_words(97, 103, 104, 105) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 28160, fnv: 0x47bcf1a10696291f, from: 0x3914, to: 0x3958, every_host: true, words: &local_mask_words(93, 94, 99, 100) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 28224, fnv: 0xd36d6594fa82659a, from: 0x37a4, to: 0x37e8, every_host: true, words: &local_mask_words(75, 78, 83, 84) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 28416, fnv: 0xa4bdd1f76a033537, from: 0x2c0c, to: 0x2c50, every_host: true, words: &local_mask_words(86, 92, 93, 94) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 28480, fnv: 0x780fe5e80f541d9e, from: 0x3194, to: 0x31d8, every_host: true, words: &local_mask_words(87, 90, 94, 95) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 28480, fnv: 0xf768e7b0c5606353, from: 0x3ebc, to: 0x3f00, every_host: true, words: &local_mask_words(75, 76, 77, 78) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 28544, fnv: 0x383339d8c512e044, from: 0x36ac, to: 0x36f0, every_host: true, words: &local_mask_words(85, 87, 88, 89) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 28608, fnv: 0xa2c9b892a387f84d, from: 0x3d84, to: 0x3dc8, every_host: true, words: &local_mask_words(70, 74, 77, 78) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 28672, fnv: 0x33d3a6b6e0412214, from: 0x38ec, to: 0x3930, every_host: true, words: &local_mask_words(101, 102, 102, 106) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 28928, fnv: 0x5211ad35a9011e45, from: 0x2f64, to: 0x2fa8, every_host: true, words: &local_mask_words(133, 134, 138, 139) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 28992, fnv: 0x7d192e0836f775fc, from: 0x3be4, to: 0x3c28, every_host: true, words: &local_mask_words(104, 107, 108, 109) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 29056, fnv: 0xa7bea7d10180d1a4, from: 0x40bc, to: 0x4100, every_host: true, words: &local_mask_words(89, 90, 91, 92) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 29120, fnv: 0x10a194453e30e1be, from: 0x3c74, to: 0x3cb8, every_host: true, words: &local_mask_words(94, 97, 101, 102) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 29248, fnv: 0x2eaf53b66d4f1e52, from: 0x30b4, to: 0x30f8, every_host: true, words: &local_mask_words(133, 134, 138, 139) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 29312, fnv: 0xd9b89a60cc19cb48, from: 0x405c, to: 0x40a0, every_host: true, words: &local_mask_words(76, 79, 82, 84) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 29504, fnv: 0x2fb25a01775b7455, from: 0x3dec, to: 0x3e30, every_host: true, words: &local_mask_words(110, 111, 116, 117) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 29568, fnv: 0xf8c3eb1be412c75e, from: 0x329c, to: 0x32e0, every_host: true, words: &local_mask_words(93, 96, 97, 98) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 29632, fnv: 0x4c8464eef2982587, from: 0x415c, to: 0x41a0, every_host: true, words: &local_mask_words(79, 81, 85, 87) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 29696, fnv: 0xac7cb81a1c3a3948, from: 0x3b9c, to: 0x3be0, every_host: true, words: &local_mask_words(92, 93, 94, 99) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 29760, fnv: 0xf9f1dfe0cd49f0b7, from: 0x41d4, to: 0x4218, every_host: true, words: &local_mask_words(86, 90, 93, 95) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 29824, fnv: 0x6950430733a5c6ec, from: 0x3f8c, to: 0x3fd0, every_host: true, words: &local_mask_words(114, 117, 118, 119) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 29824, fnv: 0x74ea7b037b61b673, from: 0x3454, to: 0x3498, every_host: true, words: &local_mask_words(101, 102, 102, 105) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 29888, fnv: 0x63c7671957ee7d48, from: 0x4034, to: 0x4078, every_host: true, words: &local_mask_words(74, 75, 76, 77) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 30016, fnv: 0x076555ec0e371d6d, from: 0x3b5c, to: 0x3ba0, every_host: true, words: &local_mask_words(87, 88, 89, 90) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 30016, fnv: 0x59f2f09bae87f744, from: 0x33ec, to: 0x3430, every_host: true, words: &local_mask_words(107, 110, 111, 112) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 30016, fnv: 0x6983c7b4602673e5, from: 0x2ffc, to: 0x3040, every_host: true, words: &local_mask_words(77, 84, 85, 86) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 30080, fnv: 0xc441e0906ffa5451, from: 0x335c, to: 0x33a0, every_host: true, words: &local_mask_words(95, 104, 105, 106) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 30208, fnv: 0x0de14b48e4b22184, from: 0x30ac, to: 0x30f0, every_host: true, words: &local_mask_words(77, 84, 85, 86) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 30208, fnv: 0x79e3c26a0ed6f40d, from: 0x3c3c, to: 0x3c80, every_host: true, words: &local_mask_words(96, 97, 98, 99) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 30272, fnv: 0x5ccb886fb3403b6d, from: 0x310c, to: 0x3150, every_host: true, words: &local_mask_words(83, 90, 91, 92) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 30336, fnv: 0x190aa831b837a458, from: 0x4424, to: 0x4468, every_host: true, words: &local_mask_words(102, 106, 109, 110) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 30400, fnv: 0x95310a9615813b95, from: 0x38d4, to: 0x3918, every_host: true, words: &local_mask_words(134, 135, 136, 137) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 30464, fnv: 0x1270e7fbfe5c3e29, from: 0x4404, to: 0x4448, every_host: true, words: &local_mask_words(82, 83, 84, 85) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 30592, fnv: 0x395f05843220036c, from: 0x3684, to: 0x36c8, every_host: true, words: &local_mask_words(118, 119, 119, 122) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 30592, fnv: 0xefd335540ce2bc73, from: 0x3d8c, to: 0x3dd0, every_host: true, words: &local_mask_words(79, 80, 81, 83) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 30848, fnv: 0xd5925f5370c9eea5, from: 0x322c, to: 0x3270, every_host: true, words: &local_mask_words(79, 86, 87, 88) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 31040, fnv: 0x68d105468c99b13d, from: 0x32cc, to: 0x3310, every_host: true, words: &local_mask_words(79, 86, 87, 88) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 31040, fnv: 0x6b9b15363ee85e82, from: 0x34b4, to: 0x34f8, every_host: true, words: &local_mask_words(105, 106, 106, 109) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 31040, fnv: 0xdd3e3ccd230122ab, from: 0x35ac, to: 0x35f0, every_host: true, words: &local_mask_words(101, 104, 105, 106) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 31168, fnv: 0x3ec3550f3016dbba, from: 0x336c, to: 0x33b0, every_host: true, words: &local_mask_words(85, 92, 93, 94) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 31168, fnv: 0xb64542ad6fd0dcc4, from: 0x42bc, to: 0x4300, every_host: true, words: &local_mask_words(131, 132, 135, 136) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 31424, fnv: 0xfe8e32eeb35e3a89, from: 0x3214, to: 0x3258, every_host: true, words: &local_mask_words(92, 97, 98, 99) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 31488, fnv: 0x4d8e0c4d6d560dca, from: 0x4454, to: 0x4498, every_host: true, words: &local_mask_words(89, 93, 96, 97) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 31552, fnv: 0x73ac64b62816c15c, from: 0x4414, to: 0x4458, every_host: true, words: &local_mask_words(131, 132, 135, 136) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 31552, fnv: 0xd27c1ced50827ce4, from: 0x321c, to: 0x3260, every_host: true, words: &local_mask_words(92, 100, 101, 102) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 31616, fnv: 0xb02cdbb7cfabcaf5, from: 0x412c, to: 0x4170, every_host: true, words: &local_mask_words(85, 89, 90, 92) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 31744, fnv: 0x64091e46379b2f7d, from: 0x478c, to: 0x47d0, every_host: true, words: &local_mask_words(91, 93, 96, 99) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 31808, fnv: 0xc1bd79d0febeacef, from: 0x47dc, to: 0x4820, every_host: true, words: &local_mask_words(84, 85, 89, 90) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 31808, fnv: 0xe62539a71d1ba490, from: 0x48bc, to: 0x4900, every_host: true, words: &local_mask_words(99, 100, 101, 102) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 31872, fnv: 0x2e935ed190502b25, from: 0x31d4, to: 0x3218, every_host: true, words: &local_mask_words(97, 100, 101, 102) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 31872, fnv: 0xb6f3e5feb1792249, from: 0x3334, to: 0x3378, every_host: true, words: &local_mask_words(101, 109, 110, 111) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 31872, fnv: 0xbf9bb20fee2ad7ca, from: 0x3e3c, to: 0x3e80, every_host: true, words: &local_mask_words(91, 93, 94, 95) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 32128, fnv: 0x709f2db6c5c4b82d, from: 0x3344, to: 0x3388, every_host: true, words: &local_mask_words(84, 90, 91, 92) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 32192, fnv: 0x1162269ec841ef67, from: 0x332c, to: 0x3370, every_host: true, words: &local_mask_words(92, 98, 99, 100) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 32192, fnv: 0x6b29df66cd7be50d, from: 0x4134, to: 0x4178, every_host: true, words: &local_mask_words(84, 89, 90, 91) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 32256, fnv: 0x70da9d6c4338ccf7, from: 0x3644, to: 0x3688, every_host: true, words: &local_mask_words(99, 104, 105, 106) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 32256, fnv: 0x80be1bff5c1fd7a4, from: 0x468c, to: 0x46d0, every_host: true, words: &local_mask_words(81, 82, 83, 84) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 32320, fnv: 0xda42da462276f12d, from: 0x39e4, to: 0x3a28, every_host: true, words: &local_mask_words(118, 121, 122, 123) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 32448, fnv: 0x37b2ef8c68d4266c, from: 0x343c, to: 0x3480, every_host: true, words: &local_mask_words(90, 96, 97, 98) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 32512, fnv: 0xbd98ba446515eff4, from: 0x4a8c, to: 0x4ad0, every_host: true, words: &local_mask_words(102, 105, 106, 108) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 32640, fnv: 0x9ce088e47b3b07dc, from: 0x468c, to: 0x46d0, every_host: true, words: &local_mask_words(75, 76, 77, 78) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 32896, fnv: 0xa902f97247ff12d7, from: 0x34bc, to: 0x3500, every_host: true, words: &local_mask_words(96, 97, 97, 105) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 32960, fnv: 0xdf91239bde184d5f, from: 0x47a4, to: 0x47e8, every_host: true, words: &local_mask_words(84, 85, 86, 87) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 33024, fnv: 0x7ec76ffc96b6f478, from: 0x3564, to: 0x35a8, every_host: true, words: &local_mask_words(96, 97, 97, 105) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 33088, fnv: 0x743bb907351f0918, from: 0x3bc4, to: 0x3c08, every_host: true, words: &local_mask_words(123, 124, 127, 128) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 33216, fnv: 0x01fced9e9a38cb06, from: 0x360c, to: 0x3650, every_host: true, words: &local_mask_words(102, 103, 103, 111) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 33472, fnv: 0x994d695414c47f7a, from: 0x3a54, to: 0x3a98, every_host: true, words: &local_mask_words(136, 137, 138, 139) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 33856, fnv: 0x43f281dab2e6bfb8, from: 0x34f4, to: 0x3538, every_host: true, words: &local_mask_words(103, 104, 104, 109) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 34176, fnv: 0x6a7b3e877eec9d51, from: 0x495c, to: 0x49a0, every_host: true, words: &local_mask_words(80, 81, 82, 83) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 34432, fnv: 0x717959f260959bb4, from: 0x34cc, to: 0x3510, every_host: true, words: &local_mask_words(100, 101, 101, 106) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 34560, fnv: 0xe05a45d589190e1e, from: 0x4d3c, to: 0x4d80, every_host: true, words: &local_mask_words(83, 86, 90, 91) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 34624, fnv: 0x46133c998857a85b, from: 0x3b24, to: 0x3b68, every_host: true, words: &local_mask_words(79, 88, 89, 90) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 34816, fnv: 0x2f065d63a324bd02, from: 0x4684, to: 0x46c8, every_host: true, words: &local_mask_words(133, 134, 138, 139) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 35136, fnv: 0x0af5913e8a04d5a8, from: 0x47cc, to: 0x4810, every_host: true, words: &local_mask_words(133, 134, 138, 139) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 35136, fnv: 0x2645416a37bfe39b, from: 0x4784, to: 0x47c8, every_host: true, words: &local_mask_words(97, 98, 98, 107) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 35264, fnv: 0xc358c1152720b333, from: 0x3cec, to: 0x3d30, every_host: true, words: &local_mask_words(81, 90, 91, 92) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 35712, fnv: 0xe3368fa1362382b1, from: 0x47a4, to: 0x47e8, every_host: true, words: &local_mask_words(97, 98, 98, 104) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 35840, fnv: 0x03af72de8495ec5d, from: 0x4e34, to: 0x4e78, every_host: true, words: &local_mask_words(87, 90, 94, 95) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 36608, fnv: 0xff25bfbc43fcacf4, from: 0x3d9c, to: 0x3de0, every_host: true, words: &local_mask_words(86, 94, 95, 96) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 37184, fnv: 0x0107b9e0d8047db2, from: 0x507c, to: 0x50c0, every_host: true, words: &local_mask_words(93, 96, 97, 98) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 37440, fnv: 0x0e30f238821db410, from: 0x521c, to: 0x5260, every_host: true, words: &local_mask_words(101, 102, 102, 105) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 37504, fnv: 0xb64b4160ca87d35d, from: 0x3fb4, to: 0x3ff8, every_host: true, words: &local_mask_words(98, 99, 99, 109) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 37504, fnv: 0xf76117ed4220109d, from: 0x54bc, to: 0x5500, every_host: true, words: &local_mask_words(134, 135, 136, 137) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 37824, fnv: 0x71a24a953f6032ec, from: 0x526c, to: 0x52b0, every_host: true, words: &local_mask_words(107, 110, 111, 112) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 37824, fnv: 0xa213ee70d89378a7, from: 0x52d4, to: 0x5318, every_host: true, words: &local_mask_words(89, 95, 96, 97) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 38336, fnv: 0x1da7f1bcd5302315, from: 0x54e4, to: 0x5528, every_host: true, words: &local_mask_words(118, 119, 119, 122) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 38336, fnv: 0x3627b3c487bd896e, from: 0x52dc, to: 0x5320, every_host: true, words: &local_mask_words(86, 92, 93, 94) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 39168, fnv: 0x4c2c2190497c2b0a, from: 0x547c, to: 0x54c0, every_host: true, words: &local_mask_words(105, 106, 106, 109) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 39424, fnv: 0xca464f69d88383f2, from: 0x5694, to: 0x56d8, every_host: true, words: &local_mask_words(101, 104, 105, 106) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 39424, fnv: 0xd284f78078e19a6c, from: 0x57ec, to: 0x5830, every_host: true, words: &local_mask_words(95, 104, 105, 106) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 39488, fnv: 0xd6d169c6b5f10c52, from: 0x4fc4, to: 0x5008, every_host: true, words: &local_mask_words(97, 100, 101, 102) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 40000, fnv: 0x842b24147d469019, from: 0x53bc, to: 0x5400, every_host: true, words: &local_mask_words(92, 97, 98, 99) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 40128, fnv: 0x177d22efd8a88818, from: 0x5784, to: 0x57c8, every_host: true, words: &local_mask_words(77, 84, 85, 86) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 40320, fnv: 0x0e134c9ee18b8b6c, from: 0x582c, to: 0x5870, every_host: true, words: &local_mask_words(77, 84, 85, 86) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 40384, fnv: 0xb06d0b64a93c6224, from: 0x58ac, to: 0x58f0, every_host: true, words: &local_mask_words(83, 90, 91, 92) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 40896, fnv: 0x5341b49c2ce0b7f0, from: 0x5b7c, to: 0x5bc0, every_host: true, words: &local_mask_words(118, 121, 122, 123) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 40896, fnv: 0x82b7d3fc4393fc53, from: 0x48dc, to: 0x4920, every_host: true, words: &local_mask_words(157, 158, 158, 159) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 41024, fnv: 0xc069974734bcd39e, from: 0x59b4, to: 0x59f8, every_host: true, words: &local_mask_words(79, 86, 87, 88) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 41088, fnv: 0x13392c78652fb334, from: 0x5844, to: 0x5888, every_host: true, words: &local_mask_words(136, 137, 138, 139) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 41152, fnv: 0xc937aaa4c09c1df7, from: 0x5a54, to: 0x5a98, every_host: true, words: &local_mask_words(79, 86, 87, 88) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 41152, fnv: 0xe948b799550ff7f2, from: 0x593c, to: 0x5980, every_host: true, words: &local_mask_words(99, 104, 105, 106) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 41280, fnv: 0xd70ab536454d5225, from: 0x5b04, to: 0x5b48, every_host: true, words: &local_mask_words(85, 92, 93, 94) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 41344, fnv: 0x36b9e73c5195dc49, from: 0x586c, to: 0x58b0, every_host: true, words: &local_mask_words(91, 99, 100, 101) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 41664, fnv: 0x300d239be387f4c2, from: 0x5974, to: 0x59b8, every_host: true, words: &local_mask_words(100, 108, 109, 110) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 41728, fnv: 0xf81fde28b58871d9, from: 0x5db4, to: 0x5df8, every_host: true, words: &local_mask_words(123, 124, 127, 128) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 42048, fnv: 0xe448211352e9412f, from: 0x59cc, to: 0x5a10, every_host: true, words: &local_mask_words(92, 98, 99, 100) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 42240, fnv: 0x9c1f18a2ff497871, from: 0x5adc, to: 0x5b20, every_host: true, words: &local_mask_words(84, 90, 91, 92) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 42432, fnv: 0x78dc7c55094bee9b, from: 0x5b6c, to: 0x5bb0, every_host: true, words: &local_mask_words(84, 90, 91, 92) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 42752, fnv: 0xc73b201c68f07d6f, from: 0x5c5c, to: 0x5ca0, every_host: true, words: &local_mask_words(90, 96, 97, 98) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 43520, fnv: 0xc0adb427982b5ba5, from: 0x5e34, to: 0x5e78, every_host: true, words: &local_mask_words(96, 97, 97, 105) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 43648, fnv: 0x1ef41fbf2319e988, from: 0x5edc, to: 0x5f20, every_host: true, words: &local_mask_words(96, 97, 97, 105) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 43840, fnv: 0xfbca78c59ddf2cee, from: 0x5f94, to: 0x5fd8, every_host: true, words: &local_mask_words(102, 103, 103, 111) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 45760, fnv: 0xd37ed0027cbb56c5, from: 0x637c, to: 0x63c0, every_host: true, words: &local_mask_words(103, 104, 104, 109) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 46272, fnv: 0x1facce8aabafac10, from: 0x4ad4, to: 0x4b18, every_host: true, words: &local_mask_words(172, 173, 173, 174) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 46336, fnv: 0x2dc9ce51580f7439, from: 0x636c, to: 0x63b0, every_host: true, words: &local_mask_words(100, 101, 101, 106) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 46464, fnv: 0x68acbaf4efa9464e, from: 0x695c, to: 0x69a0, every_host: true, words: &local_mask_words(79, 88, 89, 90) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 47104, fnv: 0xbacee20fdde43bb1, from: 0x6b0c, to: 0x6b50, every_host: true, words: &local_mask_words(81, 90, 91, 92) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 48704, fnv: 0xbd0bc797af83bed1, from: 0x6cec, to: 0x6d30, every_host: true, words: &local_mask_words(86, 94, 95, 96) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 49792, fnv: 0x31785a68053e57d9, from: 0x6fc4, to: 0x7008, every_host: true, words: &local_mask_words(98, 99, 99, 109) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 51328, fnv: 0x29736addc848dc1e, from: 0x718c, to: 0x71d0, every_host: true, words: &local_mask_words(157, 158, 158, 159) },
+    #[cfg(feature = "experimental-local-shadow-mask")]
+    Code { len: 58112, fnv: 0xa2ff11720ee549cd, from: 0x78e4, to: 0x7928, every_host: true, words: &local_mask_words(172, 173, 173, 174) },
 ]
 }
