@@ -12,9 +12,9 @@ $metadata = Join-Path $r 'metadata.json'
 $marks = Join-Path $r 'phases.csv'
 $route = Join-Path $r 'route-window.json'
 $m = Get-Content -LiteralPath $metadata -Raw | ConvertFrom-Json
-if ($m.mode -ne 'clean' -or $m.profile -ne 'series-x' -or
+if ($m.mode -notin @('clean','pix-timing-diagnostic') -or $m.profile -ne 'series-x' -or
     $m.PSObject.Properties.Name -contains 'larp_exit_code') {
-    throw 'Expected an active clean Series X benchmark'
+    throw 'Expected an active clean or PIX timing Series X benchmark'
 }
 $p = Get-Process -Id $m.larp_pid
 $pm = Get-Process -Id $m.presentmon_pid

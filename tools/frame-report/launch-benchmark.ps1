@@ -6,8 +6,9 @@
 # stream budget from options.ini, both in the package's folder, at each launch. The shader cache, the
 # game's saves and settings, and the log stay there too: cache\, data\, logs\play.log (written anew at
 # each launch).
-param([switch]$Intro, [switch]$SeriesS, [switch]$Clean, [string]$PresentMonPath, [switch]$OwnedSlabOff, [switch]$PipelineBoostOff, [switch]$HeapfeedOff, [switch]$Preload)
+param([switch]$Intro, [switch]$SeriesS, [switch]$Clean, [string]$PresentMonPath, [switch]$OwnedSlabOff, [switch]$PipelineBoostOff, [switch]$HeapfeedOff, [switch]$Preload, [switch]$PixTiming)
 $ErrorActionPreference = 'Stop'
+if ($PixTiming -and (!$Clean -or $Preload)) { throw '-PixTiming requires -Clean and cannot be combined with -Preload' }
 $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
 
@@ -54,6 +55,8 @@ if ($OwnedSlabOff) { $env:LARP_OPT_OWNED_SLAB = '0' }
 if ($PipelineBoostOff) { $env:LARP_OPT_PIPELINE_BOOST = '0' }
 if ($HeapfeedOff) { $env:LARP_OPT_HEAPFEED = '0' }
 if ($Preload) { $env:LARP_PRELOAD = '1' }
+# Timing captures need title markers, not the GPU-capture DLL or card timestamps.
+if ($PixTiming) { $env:LARP_PIX_MARKERS = '1' }
 $env:LARP_LOG = 'info'
 # Optional: uncomment to enable MFGUnlocker (DLSS FG on RTX 30-series) or HDR10 output:
 # $env:LARP_MFG_UNLOCKER = '1'
@@ -72,7 +75,7 @@ function Mark-Phase([string]$Name) {
         Export-Csv -LiteralPath $marks -NoTypeInformation -Append
 }
 $meta = [ordered]@{
-    mode = $(if ($Preload) { 'preload' } elseif ($Clean) { 'clean' } else { 'diagnostic' })
+    mode = $(if ($Preload) { 'preload' } elseif ($PixTiming) { 'pix-timing-diagnostic' } elseif ($Clean) { 'clean' } else { 'diagnostic' })
     started_utc = [DateTime]::UtcNow.ToString('o')
     qpc_frequency = [Diagnostics.Stopwatch]::Frequency
     profile = $(if ($SeriesS) { 'series-s' } else { 'series-x' })
@@ -80,6 +83,7 @@ $meta = [ordered]@{
     stream_budget = $opt['stream_budget']
     owned_slab_requested = $(if ($OwnedSlabOff) { 'off' } else { 'default' })
     pipeline_boost_requested = $(if ($PipelineBoostOff) { 'off' } else { 'default' })
+    pix_markers_requested = [bool]$PixTiming
     heapfeed_requested = $(if ($HeapfeedOff) { 'off' } else { 'default' })
     executable_sha256 = (Get-FileHash -LiteralPath (Join-Path $bin 'larp.exe') -Algorithm SHA256).Hash
 }

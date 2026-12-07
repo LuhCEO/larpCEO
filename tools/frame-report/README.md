@@ -98,3 +98,19 @@ as gameplay measurements.
 For A/B testing the fed-heap fast paths use -HeapfeedOff on the control, with
 all other switches held constant. Fed-heap merging remains disabled during
 card timing or PIX GPU capture.
+
+## PIX timing diagnostics
+
+Launch with -Clean -PixTiming -OwnedSlabOff. This records the mode as
+pix-timing-diagnostic, retains title frame capture and PresentMon, and
+forwards title PIX event markers without loading the PIX GPU capture DLL
+or enabling card timings. It is not a clean FPS benchmark.
+
+Arm the usual 120-second route timer at the in-world starting point, then
+immediately run capture-pix-timing.ps1 with the same -RunDirectory and
+-PixToolPath pointing at the installed pixtool.exe. It requests two
+five-second timing captures at route seconds 15 and 70, with CPU samples
+and context-switch call stacks disabled. Capture command QPC envelopes
+are stored separately from the route marks; actual capture durations
+come from PIX. A failed or late capture is not a clean FPS result.
+The route timer still uses the verified normal title shutdown path.
