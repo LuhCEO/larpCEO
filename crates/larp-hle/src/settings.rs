@@ -29,7 +29,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, Kind, OBJECT_DETAIL_DISTANCE_KEY, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
@@ -163,7 +163,7 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// made while the title runs takes effect at once, and [`asking`] runs
 /// every frame (the LOD scale's hold rides on it).
 static LIVE: AtomicBool = AtomicBool::new(false);
-/// The world LOD scale the `lod_scale` option asked for, as f32 bits (`0` =
+/// The world LOD scale the `object_detail_distance` option asked for, as f32 bits (`0` =
 /// nothing asked): the title's LOD start-up stores 1.0 over it and a
 /// subsystem init 0.0, and its per-frame consumer divides by it, so
 /// [`lod_scale_once`] puts the asked value back.
@@ -780,7 +780,7 @@ pub fn lod_scale_at(at: usize) {
     LOD_SCALE_AT.store(at, Ordering::Relaxed);
 }
 
-/// The value the `lod_scale` option asks this run for, `None` for the
+/// The value the `object_detail_distance` option asks this run for, `None` for the
 /// title's own: as much of it as the hold needs (`0` = nothing asked).
 fn lod_want(want: Option<f64>) {
     LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
@@ -816,7 +816,7 @@ fn lod_say(said: &AtomicU8) -> bool {
     true
 }
 
-/// One hold of the title's world LOD scale: what the `lod_scale` option
+/// One hold of the title's world LOD scale: what the `object_detail_distance` option
 /// asked for is put back whenever the title has replaced it (its LOD
 /// start-up stores 1.0 at +0x1df504d, a subsystem init 0.0 at +0x5c7c855,
 /// and the per-frame consumer divides by it, so 0.0 is worse than 1.0).
@@ -1047,7 +1047,7 @@ pub unsafe fn applying(block: *mut u8) {
     s.applied = true;
     let mut ours = Vec::new();
     for o in &mut s.opts {
-        if o.def.key == "lod_scale" {
+        if o.def.key == OBJECT_DETAIL_DISTANCE_KEY {
             lod_want(o.written());
         }
         // SAFETY: the caller's block.
@@ -1283,10 +1283,11 @@ mod tests {
     /// The title's first [`applying`] of a block holding its own `taa`:
     /// with `taa` at default the block keeps the title's value (nothing of
     /// ours goes in); an explicit 0, 1 or 2 is written over it. Either way
-    /// the title's value is read first. The only test of this module that
-    /// sets [`super::STATE`].
+    /// the title's value is read first. Also exercise the renamed LOD option
+    /// through this same apply path, keeping a single test that owns
+    /// [`super::STATE`].
     #[test]
-    fn taa_at_default_leaves_the_titles_value_untouched() {
+    fn applying_preserves_defaults_and_arms_the_renamed_lod_hold() {
         let taa = SETTINGS
             .iter()
             .find(|s| s.key == "taa")
@@ -1297,12 +1298,12 @@ mod tests {
         const TITLE: f64 = 2.0;
         // With `taa` at `pick`: the block's `taa` after the apply, and the
         // title's value as read.
-        let apply = |pick: Pick| {
+        let apply = |def: &'static Setting, title_value: f64, pick: Pick| {
             *state() = Some(State {
                 path: PathBuf::new(),
                 file: file::File::parse(""),
                 opts: vec![Opt {
-                    def: taa,
+                    def,
                     wanted: pick,
                     running: pick,
                     queued: None,
@@ -1318,17 +1319,29 @@ mod tests {
             let block = copy.as_mut_ptr().cast::<u8>();
             // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
             let after = unsafe {
-                put(block, taa.target, TITLE);
+                put(block, def.target, title_value);
                 applying(block);
-                get(block, taa.target)
+                get(block, def.target)
             };
             let title = state().take().and_then(|s| s.opts[0].title);
             (after, title)
         };
-        assert_eq!(apply(None), (Some(TITLE), Some(TITLE)));
+        assert_eq!(apply(taa, TITLE, None), (Some(TITLE), Some(TITLE)));
         for (i, c) in taa.choices.iter().enumerate() {
-            assert_eq!(apply(Some(i)), (Some(c.value), Some(TITLE)), "taa {}", c.text);
+            assert_eq!(apply(taa, TITLE, Some(i)), (Some(c.value), Some(TITLE)), "taa {}", c.text);
         }
+
+        let lod = SETTINGS.iter().find(|s| s.key == "object_detail_distance").unwrap();
+        let pick = parse(lod, "1.5").expect("supported LOD value");
+        assert_eq!(apply(lod, 1.0, pick), (Some(1.5), Some(1.0)));
+        let want = super::LOD_WANT.load(Ordering::Relaxed);
+        assert_eq!(want, 1.5f32.to_bits(), "the canonical key must arm the hold");
+        let mut cell = 1.0f32.to_bits();
+        let at = std::ptr::addr_of_mut!(cell) as usize;
+        assert_eq!(lod_hold(want, at), Some(1.0f32.to_bits()));
+        assert_eq!(unsafe { (at as *const u32).read_volatile() }, 1.5f32.to_bits());
+        assert_eq!(apply(lod, 1.0, None), (Some(1.0), Some(1.0)));
+        assert_eq!(super::LOD_WANT.load(Ordering::Relaxed), 0, "default disarms the hold");
     }
 
     /// `upscaler_mode` read from a variable of its own, so no other test
