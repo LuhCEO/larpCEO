@@ -1332,14 +1332,16 @@ mod tests {
         }
 
         let lod = SETTINGS.iter().find(|s| s.key == "object_detail_distance").unwrap();
-        let pick = parse(lod, "1.5").expect("supported LOD value");
-        assert_eq!(apply(lod, 1.0, pick), (Some(1.5), Some(1.0)));
-        let want = super::LOD_WANT.load(Ordering::Relaxed);
-        assert_eq!(want, 1.5f32.to_bits(), "the canonical key must arm the hold");
-        let mut cell = 1.0f32.to_bits();
-        let at = std::ptr::addr_of_mut!(cell) as usize;
-        assert_eq!(lod_hold(want, at), Some(1.0f32.to_bits()));
-        assert_eq!(unsafe { (at as *const u32).read_volatile() }, 1.5f32.to_bits());
+        for (text, value) in [("1.25", 1.25), ("1.5", 1.5)] {
+            let pick = parse(lod, text).expect("supported LOD value");
+            assert_eq!(apply(lod, 1.0, pick), (Some(value), Some(1.0)));
+            let want = super::LOD_WANT.load(Ordering::Relaxed);
+            assert_eq!(want, (value as f32).to_bits(), "the canonical key must arm the hold");
+            let mut cell = 1.0f32.to_bits();
+            let at = std::ptr::addr_of_mut!(cell) as usize;
+            assert_eq!(lod_hold(want, at), Some(1.0f32.to_bits()));
+            assert_eq!(unsafe { (at as *const u32).read_volatile() }, (value as f32).to_bits());
+        }
         assert_eq!(apply(lod, 1.0, None), (Some(1.0), Some(1.0)));
         assert_eq!(super::LOD_WANT.load(Ordering::Relaxed), 0, "default disarms the hold");
     }
