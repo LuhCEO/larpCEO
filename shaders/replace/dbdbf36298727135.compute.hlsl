@@ -4275,14 +4275,11 @@ void comp_main()
             uint _17660 = _17649 + 4u;
             uint _17661 = _17660 + _17639;
             uint _17669 = asuint(asfloat(heap_ByteAddressBuffer(_17630).Load<uint>((min(((_17661 < _17639) ? _17660 : _17661), 2147483584u) >> 2u) * 4 + 0)));
+            heap_RWTexture2D_float4(_17645)[uint2(_360, _361)] = asfloat(_17624 ? 2u : 0u).x;
             uint _17677 = _17650 + _17639;
             uint _17687 = (_17669 >> 21u) & 1u;
             bool _17688 = _17687 != 0u;
-            // One tile per wave; elect an active writer even in this branch.
-            if (WaveIsFirstLane())
-            {
-                heap_RWTexture2D_float4(_17645)[uint2(_360, _361)] = asfloat((_17624 ? 2u : 0u) | (_366 & 16u)).x;
-            }
+            heap_RWTexture2D_float4(_17645)[uint2(_360, _361)] = asfloat(WaveReadLaneFirst(asuint(heap_RWTexture2D_float4(_17645)[uint2(_360, _361)].xxxx.x)) | (_366 & 16u)).x;
             bool _17699 = !_17688;
             uint _30633;
             uint _30634;
